@@ -272,8 +272,67 @@ goto prepare_start
 :already_running
 echo.
 echo KPA Bridge is already running (or an older KPA1500 bridge).
-choice /c YN /n /m "Stop it now?  Y = stop it,  N = leave it running: "
-if errorlevel 2 goto after_bridge
+echo.
+echo   1  Show the Applet window   (just press Enter)
+echo   2  Open the full panel in the browser
+echo   3  Open the FlexRadio status page
+echo   4  Change settings          (opens this file in Notepad)
+echo   5  Restart the bridge
+echo   6  Stop the bridge
+echo   7  View the log file        (opens in Notepad)
+echo   8  Watch the live messages  (here; press Ctrl+C to stop watching, the bridge keeps running)
+echo   9  Leave it as it is
+echo.
+set "ANS=1"
+set /p "ANS=Your choice [1]: "
+if "%ANS%"=="" set "ANS=1"
+if "%ANS%"=="1" goto m_applet
+if "%ANS%"=="2" goto m_panel
+if "%ANS%"=="3" goto m_flex
+if "%ANS%"=="4" goto m_settings
+if "%ANS%"=="5" goto m_restart
+if "%ANS%"=="6" goto m_stop
+if "%ANS%"=="7" goto m_log
+if "%ANS%"=="8" goto m_live
+echo Left running.
+timeout /t 2 >nul
+exit /b 0
+:m_applet
+echo Showing the Applet ...
+call "%BRIDGE_DIR%\Open_Applet.bat"
+timeout /t 2 >nul
+exit /b 0
+:m_panel
+start "" "http://127.0.0.1:8080"
+timeout /t 2 >nul
+exit /b 0
+:m_flex
+start "" "http://127.0.0.1:8080/flex"
+timeout /t 2 >nul
+exit /b 0
+:m_settings
+echo Opening this file in Notepad. Change the settings, save it, then use Restart.
+start "" notepad "%~f0"
+timeout /t 2 >nul
+exit /b 0
+:m_log
+if not exist "%BRIDGE_DIR%\kpa1500_bridge.log" echo There is no log file yet in %BRIDGE_DIR%.
+if not exist "%BRIDGE_DIR%\kpa1500_bridge.log" pause
+if exist "%BRIDGE_DIR%\kpa1500_bridge.log" start "" notepad "%BRIDGE_DIR%\kpa1500_bridge.log"
+exit /b 0
+:m_live
+echo Live messages from the bridge. Press Ctrl+C to stop watching (the bridge keeps running).
+echo.
+powershell -NoProfile -Command "Get-Content -Path '%BRIDGE_DIR%\kpa1500_bridge.log' -Tail 60 -Wait"
+exit /b 0
+:m_restart
+echo Stopping the bridge ...
+%PYCMD% "%BRIDGE_DIR%\%BRIDGE_SCRIPT%" --stop-running
+echo Waiting 10 seconds so the radio can drop the old connection ...
+timeout /t 10 /nobreak >nul
+echo Starting again ...
+goto prepare_start
+:m_stop
 echo Stopping the bridge ...
 %PYCMD% "%BRIDGE_DIR%\%BRIDGE_SCRIPT%" --stop-running
 timeout /t 3 >nul
