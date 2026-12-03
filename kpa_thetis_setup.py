@@ -1569,7 +1569,7 @@ def container_rows(cid, notes, width, height, items, x=100, y=100, nfields=23):
 
 DEFAULT_BUTTONS = ["opr", "atu", "ant", "amp", "tune", "atutune", "sot", "dummy", "key",
                    "fault", "lpalarm", "lpmode", "fandn", "fanup", "open_help", "open_panel"]
-BUTTON_IDS = set(DEFAULT_BUTTONS) | {"gap", "title", "open_help", "open_panel", "open_applet", "open_take"}
+BUTTON_IDS = set(DEFAULT_BUTTONS) | {"gap", "title", "open_help", "open_panel", "open_applet", "open_take", "idnow", "idauto"}
 
 
 TM_DEFAULT = ["status", "freq", "fwd", "swr", "drive", "refl", "pa", "fault", "lpp", "lps", "lptext"]
@@ -1793,6 +1793,8 @@ def build_containers(b, out4, lp100, layout=None, meters=None, knobwin=None, met
             "lpmode": B("LP MODE", "LP MODE", "KPA_LP_MODE", "KPA_LP_MODE"),
             "fandn": B("FAN -", "FAN -", "KPA_FAN_DOWN", "KPA_FAN_DOWN"),
             "fanup": B("FAN +", "FAN +", "KPA_FAN_UP", "KPA_FAN_UP"),
+            "idnow": B("ID NOW", "ID NOW", "KPA_ID_NOW", "KPA_ID_NOW"),
+            "idauto": B("AUTO ID ON", "AUTO ID OFF", "KPA_ID_OFF", "KPA_ID_ON", L("AID", "%%%s.id_enabled%% == 1" % T)),
         }
         for nm, lab in (("open_help", "HELP"), ("open_panel", "SETTINGS"), ("open_applet", "APPLET")):
             CAT[nm] = B(lab, lab, "KPA_OPEN_" + nm.split("_")[1].upper(), "KPA_OPEN_" + nm.split("_")[1].upper())

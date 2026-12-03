@@ -420,6 +420,7 @@ class FlexRadioLink(threading.Thread):
         self.sock = None
         self.buf = b""
         self.seq = 0
+        self.done = threading.Event()  # set when this link's thread has finished (after a stop)
         self.state = "off"           # off, searching, connecting, registering, registered, error
         self.error = ""
         self.radio_ip = ""
@@ -509,6 +510,9 @@ class FlexRadioLink(threading.Thread):
                             PGXL_MODEL, TGXL_MODEL) and kv.get("ip") == self.emu.adv_ip:
                         self.handles[model or "?"] = m.group(1)
                         self.radio_status[model or "?"] = body[:200]
+                    elif self.role == "PGXL" and model in (PGXL_MODEL, TGXL_MODEL) and kv.get("ip") == "127.0.0.1":
+                        # left-over entry (address 127.0.0.1, not one of ours): remove it later
+                        self.todo.append(("ghost", m.group(1)))
             elif body.startswith("transmit ") and self.role == "PGXL":
                 kv = parse_kv(body[len("transmit "):])
                 try:
@@ -539,6 +543,12 @@ class FlexRadioLink(threading.Thread):
 
     # ---- the session --------------------------------------------------
     def run(self):
+        try:
+            self._run_loop()
+        finally:
+            self.done.set()
+
+    def _run_loop(self):
         while not self.emu.stop.is_set():
             try:
                 self._session()
@@ -560,9 +570,9 @@ class FlexRadioLink(threading.Thread):
                 self._drop()
             # be gentle with the radio: wait longer after each failed try (5, 10, 20, 40, then 60 seconds)
             # and start again at 5 seconds once a login has worked
-            if self.role == "TGXL" and self.state == "searching":
-                self._fails = 0                       # only waiting for the amplifier login: no back-off, look again soon
-                self.emu.stop.wait(1.0)
+            if self.role == "TGXL":
+                # the tuner logs in right after the amplifier: wait only a short time, never the long back-off
+                self.emu.stop.wait(1.0 if self.state == "searching" else 4.0)
                 continue
             if self.state == "registered":
                 self._fails = 0
@@ -572,6 +582,7 @@ class FlexRadioLink(threading.Thread):
     def _drop(self):
         s, self.sock = self.sock, None
         self.handles, self.meters, self.il_id, self.il_mode = {}, [], None, None
+        self.__dict__.pop("_meter_cache", None)     # meter list of the OLD radio session: never reuse it (the radio reuses handles after a reboot)
         self.slices, self.follow_hz = {}, 0
         self.rfpower = self.tunepower = None
         was_tx, self.radio_tx = self.radio_tx, False
@@ -591,9 +602,10 @@ class FlexRadioLink(threading.Thread):
         ip = self.emu.radio_ip
         if ip.lower() == "auto" and self.role == "TGXL":
             ip = self.emu.radio_ip_found
-            if not ip:
+            pl = getattr(self.emu, "link", None)
+            if not ip or (pl is not None and pl.state != "registered"):
                 self.state = "searching"
-                raise ConnectionError("waiting for the amplifier login to find the radio")
+                raise ConnectionError("waiting for the amplifier login to finish")
         elif ip.lower() == "auto":
             self.state = "searching"
             ip = discover_radio(6.0, self.emu.stop)
@@ -663,6 +675,8 @@ class FlexRadioLink(threading.Thread):
                         self._set_rfpower(item[1])
                     elif isinstance(item, tuple) and item[0] == "tunepower":
                         self._set_tunepower(item[1])
+                    elif isinstance(item, tuple) and item[0] == "ghost":
+                        self._remove_ghost(item[1])
             if now >= next_ping:
                 code, msg = self.cmd("ping", 2.0)
                 if code is None:
@@ -769,6 +783,10 @@ class FlexRadioLink(threading.Thread):
             if not self.rx_sample:
                 self.rx_sample = d[:44].hex(" ")
             ours = {m[1]: m[0] for m in self.meters}
+            lt = getattr(self.emu, "link_t", None)
+            if lt is not None:
+                for m in lt.meters:
+                    ours.setdefault(m[1], "T_" + m[0])        # the tuner's meters: shown as T_RL, T_FWD
             if not ours:
                 continue
             for i in range(28, len(d) - 3, 4):
@@ -880,9 +898,14 @@ class FlexRadioLink(threading.Thread):
             self.emu.log("FLEX meters: no echo from the radio - trying packet style %d: %s"
                          % (self.variant, METER_VARIANTS[self.variant]))
 
+    def is_alive_thread(self):
+        return bool(self.is_alive())
+
     def _send_meters(self, snap):
         if self.role != "PGXL":
             return              # one packet from the amp's link carries the tuner's meters too
+        if self.emu.stop.is_set():
+            return              # leaving: no more meter packets while the radio removes our meters
         self._pick_variant()
         if self.emu.verbose and time.time() - getattr(self, "_mlog", 0) > 10:
             self._mlog = time.time()
@@ -965,7 +988,25 @@ class FlexRadioLink(threading.Thread):
         if self.il_id is not None and self.il_mode == "enabled":
             self.cmd("interlock ready %s" % self.il_id, 1.0)
 
+    def _remove_ghost(self, handle):
+        """a left-over amplifier/tuner entry at 127.0.0.1 (not ours, created by an earlier session) would be
+        the first one the Maestro shows - its meters stay flat. Ask the radio to remove it (once per entry)."""
+        done = self.__dict__.setdefault("_ghosts_done", set())
+        if handle in done or handle in self.handles.values():
+            return
+        done.add(handle)
+        code, msg = self.cmd("amplifier remove %s" % handle, 2.0)
+        self.emu.log("FLEX radio: removed left-over amplifier entry %s -> %s"
+                     % (handle, "ok" if code == 0 else "code %s %s" % (code, msg)))
+
     def _goodbye(self):
+        if self.role == "PGXL" and self.emu.stop.is_set():
+            # leave the radio gently: the tuner connection closes first, then (after a short pause) this one,
+            # and no meter packets are sent while the radio removes our amplifier and meters
+            lt = getattr(self.emu, "link_t", None)
+            if lt is not None and lt.is_alive_thread():
+                lt.done.wait(2.0)
+            time.sleep(0.8)
         try:
             if self.il_id is not None:
                 self.cmd("interlock remove %s" % self.il_id, 1.0)
@@ -1112,6 +1153,13 @@ class FlexEmulation:
     def note_unknown(self, text):
         self.unknown = (self.unknown + [time.strftime("%H:%M:%S ") + text])[-20:]
         self.log("FLEX UNKNOWN MESSAGE - please keep this line: " + text)
+
+    def wait_closed(self, timeout=4.0):
+        """after the bridge's stop signal: wait until the radio logins have left in order (tuner, then amp)"""
+        t0 = time.time()
+        for link in (self.link_t, self.link):
+            if link is not None and link.is_alive():
+                link.done.wait(max(0.1, timeout - (time.time() - t0)))
 
     def start(self):
         if not self.adv_ip:
@@ -1854,6 +1902,17 @@ def selftest(verbose=False):
     check("login: tuner meter numbers announced BEFORE the tuner link knew its meters are still corrected",
           {m[0]: m[1] for m in tm.meters} == {"RL": 71, "FWD": 72})
     tm.meters[:] = saved
+    _adv = emu2.adv_ip
+    emu2.adv_ip = "192.168.9.9"          # in this test the bridge itself sits at 127.0.0.1
+    fr.push("S0|amplifier 0x0BADBAD1 ip=127.0.0.1 model=PowerGeniusXL serial_num=2-50/18-0100 state=STANDBY")
+    check("login: a left-over amplifier entry at 127.0.0.1 is removed from the radio",
+          wait(lambda: any(x.startswith("amplifier remove 0x0BADBAD1") for x in fr.cmds), 3))
+    emu2.adv_ip = _adv
+    spare = FlexRadioLink(emu2, "TGXL")
+    spare._meter_cache = {1: {"src": "AMP", "num": "0x1", "nam": "RL"}}
+    spare._drop()
+    check("login: the meter list of an old radio session is thrown away when the link drops",
+          "_meter_cache" not in spare.__dict__)
     fr.push("S0|transmit tune=1")
     check("login: the radio's TUNE starting (transmit tune=1) reaches the bridge's Standby on Tune",
           wait(lambda: emu2.b.tune_calls == [True], 3))

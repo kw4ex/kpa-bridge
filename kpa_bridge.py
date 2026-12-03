@@ -198,6 +198,7 @@ import datetime
 import hashlib
 import hmac
 import html
+import io
 import ipaddress
 import json
 import math
@@ -209,11 +210,13 @@ import subprocess
 import sys
 import threading
 import time
+import wave
+from array import array
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "3.0gg"
+VERSION = "3.0go"
 BUILD_DATE = "2026-11-24"
 
 # Flex part (v3.0): shows the KPA1500 to FlexRadio SmartSDR as a PGXL amplifier and TGXL tuner.
@@ -257,7 +260,7 @@ NOANT_LEARN_MARGIN = 6    # learn: limit = level measured with no antenna + this
 # Thetis Controls window buttons (ids shared with kpa_thetis_setup.py)
 TB_DEFAULT = ["title", "opr", "atu", "ant", "amp", "tune", "atutune", "sot", "dummy", "key",
               "fault", "lpalarm", "lpmode", "fandn", "fanup", "open_help", "open_panel"]
-TB_OPEN = ["open_help", "open_panel", "open_applet", "open_take"]      # HELP and SETTINGS are in the standard layout; APPLET is optional
+TB_OPEN = ["open_help", "open_panel", "open_applet", "open_take", "idnow", "idauto"]      # HELP and SETTINGS are in the standard layout; APPLET is optional
 TB_IDS = set(TB_DEFAULT) | {"gap"} | set(TB_OPEN)
 
 
@@ -268,7 +271,8 @@ CUSTOM_MAX = 8
 CUSTOM_ITEMS_MAX = 31
 NUM_PRESETS = 4
 CUSTOM_BUTTONS = ["opr", "atu", "ant", "amp", "tune", "atutune", "sot", "key", "dummy", "fault",
-                  "lpalarm", "lpmode", "fandn", "fanup", "open_help", "open_panel", "open_applet", "open_take"]
+                  "lpalarm", "lpmode", "fandn", "fanup", "open_help", "open_panel", "open_applet", "open_take",
+                  "idnow", "idauto"]
 NUM_LINKS = ("", "dg_limit", "tune_timeout")      # a stored number, the over-drive limit, the TUNE auto-stop time
 
 
@@ -424,6 +428,142 @@ def clean_dg_num(x, default, lo, hi):
     if v != v:
         return default
     return round(max(lo, min(hi, v)), 1)
+
+
+# ---- Auto ID: play a recorded ID (a Thetis recorder slot) through the radio on a schedule ----
+AUTOID_EVERY = (1, 2, 3, 5, 10, 15, 20, 30, 60)          # minutes between IDs
+AUTOID_DEFAULT = {"enabled": False, "slot": 1, "rx": 1, "gain_db": 0, "every_min": 10, "offset_min": 0,
+                  "lead_ms": 0, "only_if_tx": True, "skip_busy": True,
+                  "call": "", "cw_wpm": 18, "cw_tone": 700, "folder": ""}
+
+
+def clean_autoid(d, base=None):
+    """settings / panel values for Auto ID -> a complete, safe dict (anything unusable keeps the old value)"""
+    out = dict(AUTOID_DEFAULT)
+    if isinstance(base, dict):
+        out.update({k: base[k] for k in AUTOID_DEFAULT if k in base})
+    if not isinstance(d, dict):
+        return out
+
+    def num(key, lo, hi):
+        try:
+            v = int(round(float(d[key])))
+        except (KeyError, TypeError, ValueError):
+            return
+        out[key] = max(lo, min(hi, v))
+    num("slot", 1, 128)
+    num("rx", 1, 2)
+    num("gain_db", -70, 70)
+    num("offset_min", 0, 59)
+    num("lead_ms", 0, 3000)
+    num("cw_wpm", 8, 35)
+    num("cw_tone", 300, 1200)
+    if "call" in d:
+        out["call"] = re.sub(r"[^A-Z0-9/]", "", str(d["call"]).upper())[:16]
+    if "folder" in d:
+        out["folder"] = "".join(ch for ch in str(d["folder"]) if ch >= " ").strip().strip('"')[:260]
+    if "every_min" in d:
+        try:
+            v = int(float(d["every_min"]))
+            if v in AUTOID_EVERY:
+                out["every_min"] = v
+        except (TypeError, ValueError):
+            pass
+    for key in ("enabled", "only_if_tx", "skip_busy"):
+        if key in d:
+            out[key] = d[key] is True or str(d[key]).lower() in ("1", "true", "yes", "on")
+    return out
+
+
+MORSE = {"A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".", "F": "..-.", "G": "--.", "H": "....",
+         "I": "..", "J": ".---", "K": "-.-", "L": ".-..", "M": "--", "N": "-.", "O": "---", "P": ".--.",
+         "Q": "--.-", "R": ".-.", "S": "...", "T": "-", "U": "..-", "V": "...-", "W": ".--", "X": "-..-",
+         "Y": "-.--", "Z": "--..", "0": "-----", "1": ".----", "2": "..---", "3": "...--", "4": "....-",
+         "5": ".....", "6": "-....", "7": "--...", "8": "---..", "9": "----.", "/": "-..-."}
+AUTOID_WAV_MAX = 8 * 1024 * 1024     # biggest ID recording the panel may upload
+
+
+def cw_wav_bytes(text, wpm=18, tone=700, rate=22050):
+    """a Morse code recording of `text` as a mono 16-bit WAV file (bytes). Standard timing: dot = 1.2/wpm s,
+    dash = 3 dots, gap between letters 3 dots, between words 7 dots; 5 ms soft edges so it does not click"""
+    dot = int(rate * 1.2 / max(5, wpm))
+    ramp = max(1, int(rate * 0.005))
+    pcm = array("h")
+
+    def silence(n):
+        pcm.extend([0] * n)
+
+    def beep(n):
+        for i in range(n):
+            g = min(1.0, i / ramp, (n - 1 - i) / ramp)
+            pcm.append(int(0.6 * 32767 * g * math.sin(2 * math.pi * tone * i / rate)))
+    silence(int(rate * 0.25))
+    for word in text.upper().split():
+        for ch in word:
+            code = MORSE.get(ch)
+            if not code:
+                continue
+            for k, sym in enumerate(code):
+                beep(dot if sym == "." else 3 * dot)
+                if k < len(code) - 1:
+                    silence(dot)
+            silence(3 * dot)
+        silence(4 * dot)                    # 3 after the last letter + 4 = a 7-dot word gap
+    silence(int(rate * 0.15))
+    if sys.byteorder == "big":
+        pcm.byteswap()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(pcm.tobytes())
+    return buf.getvalue()
+
+
+def wav_check(data):
+    """is `data` a plain PCM WAV file the radio program can play? -> (ok, text). text: length and format, or why not"""
+    try:
+        with wave.open(io.BytesIO(data), "rb") as w:
+            ch, sw, rate, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+    except Exception:
+        return False, "that is not a plain WAV file (use an uncompressed PCM .wav; MP3, M4A and similar will not do)"
+    secs = n / float(rate) if rate else 0.0
+    if secs < 0.2:
+        return False, "that recording is empty or shorter than 0.2 seconds"
+    if secs > 60:
+        return False, "that recording is %.0f seconds long; an ID should be under 60 seconds" % secs
+    return True, "%.1f s, %s, %d Hz, %d-bit" % (secs, "stereo" if ch == 2 else "mono", rate, sw * 8)
+
+
+def autoid_default_folder():
+    """the radio program's normal audio folder: <your Music folder>\\Thetis"""
+    music = None
+    if os.name == "nt":
+        try:
+            import ctypes
+            buf = ctypes.create_unicode_buffer(260)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 0x000D, None, 0, buf) == 0:     # CSIDL_MYMUSIC
+                music = buf.value
+        except Exception:
+            music = None
+    return os.path.join(music or os.path.join(os.path.expanduser("~"), "Music"), "Thetis")
+
+
+def autoid_cat_folder(cfg):
+    return os.path.join((cfg.get("folder") or "").strip() or autoid_default_folder(), "cat")
+
+
+def autoid_next_mark(cfg, now):
+    """the next moment (epoch seconds, on a whole minute) at which an ID is due after `now`:
+    every N minutes, counted from the offset minute of each hour (every 10 / offset 0 = :00 :10 :20 ...)"""
+    every, off = cfg["every_min"], cfg["offset_min"] % cfg["every_min"]
+    t = (int(now) // 60 + 1) * 60
+    for _ in range(61):
+        if time.gmtime(t).tm_min % every == off:
+            return float(t)
+        t += 60
+    return float(t)
 
 
 def clean_thetis_buttons(tb):
@@ -638,6 +778,8 @@ MMIO_COMMANDS = {
     "KPA_KEY_TOGGLE": "toggle_key", "KPA_KEY_SOFT": "key_soft", "KPA_KEY_HW": "key_hw",
     "KPA_RADIO_TUNE": "radio_tune", "KPA_RADIO_TUNE_STOP": "radio_tune_stop",
 }
+MMIO_COMMANDS.update({"KPA_ID_NOW": "autoid_now", "KPA_ID_ON": "autoid_on", "KPA_ID_OFF": "autoid_off",
+                      "KPA_ID_TOGGLE": "autoid_toggle"})
 MMIO_COMMANDS["KPA_TAKE_CONTROL"] = "take_control_btn"
 MMIO_COMMANDS.update({"KPA_OPEN_HELP": "open_help", "KPA_OPEN_PANEL": "open_panel", "KPA_OPEN_APPLET": "applet_window"})
 for _i in range(1, USER_PROGRAMS_MAX + 1):
@@ -1466,7 +1608,7 @@ class CatLink(threading.Thread):
 APPLET_SECTIONS = ("telemetry", "controls", "knob", "lp100")
 APPLET_ITEMS = ("fwd", "drv", "swr", "refl", "temp", "volts", "amps", "lpwr", "lswr",
                 "opr", "atu", "ant", "amp", "tune", "atutune", "sot", "dummy", "key", "fault",
-                "fandn", "fanup", "lpalarm", "lpmode", "hfreq", "hopr", "hpwr")
+                "fandn", "fanup", "lpalarm", "lpmode", "idnow", "idauto", "hfreq", "hopr", "hpwr")
 APPLET_COLORS = ("bg", "panel", "text", "dim", "accent", "ok", "warn", "bad", "meter")
 APPLET_THEMES = ("dark", "light", "contrast", "nereus", "amber")
 
@@ -1726,6 +1868,8 @@ body{font-family:"Segoe UI",system-ui,-apple-system,sans-serif;font-size:var(--f
 .ban{border-radius:calc(var(--radius) - 2px);padding:5px 9px;font-weight:700;margin-top:6px;display:none}
 .ban.bad{background:var(--bad);color:#fff}.ban.warn{background:var(--warn);color:#000}
 .ban.show{display:block}
+#bFollow{display:block;min-height:1.5em;background:transparent;color:var(--dim);font-weight:400}
+#bFollow.warn{background:var(--warn);color:#000;font-weight:700}
 .grid{display:grid;grid-template-columns:repeat(var(--cols),minmax(0,1fr));gap:var(--gap)}
 .m .mh{display:flex;justify-content:space-between;font-size:.88em}
 .m .ml{color:var(--dim)}.m .mv{font-variant-numeric:tabular-nums;font-weight:600}
@@ -1769,7 +1913,7 @@ body.stale #app>*{opacity:.45}
   <a class="ib" href="/" target="_blank" rel="noopener" title="Open the full bridge panel" style="text-decoration:none">Panel</a>
  </div>
  <div id="bans">
-  <div class="ban warn" id="bFollow"></div>
+  <div class="ban" id="bFollow">Amp frequency: ---</div>
   <div class="ban bad" id="bFault"></div>
   <div class="ban warn" id="bNoAnt"></div>
   <div class="ban warn" id="bDrive"></div>
@@ -1820,7 +1964,9 @@ const BUTTONS=[
  ['fandn','FAN -','FAN -',null,'fan_down','fan_down'],
  ['fanup','FAN +','FAN +',null,'fan_up','fan_up'],
  ['lpalarm','LP ALARM','LP ALARM',null,'lp_alarm','lp_alarm'],
- ['lpmode','LP MODE','LP MODE',null,'lp_mode','lp_mode']];
+ ['lpmode','LP MODE','LP MODE',null,'lp_mode','lp_mode'],
+ ['idnow','ID NOW','ID NOW',null,'autoid_now','autoid_now'],
+ ['idauto','AUTO ID ON','AUTO ID OFF',m=>m.id_enabled==1,'autoid_off','autoid_on']];
 const DEF={theme:'dark',colors:{},font:14,cols:2,bar:16,radius:8,gap:8,title:'KPA1500',width:460,height:780,zoom:100,fit:true,caps:true,
  order:SECTIONS.map(s=>s[0]),hide:[],hide_items:[]};
 let skin=JSON.parse(JSON.stringify(DEF)),S=null,loaded=false,dirty=false,peakMs=4000;
@@ -1899,15 +2045,17 @@ function render(s){
  S=s;fitSoon();const m=s.mm||{};
  $('bDown').classList.remove('show');document.body.classList.remove('stale');
  const rn={thetis:'Thetis',nereus:'NereusSDR'}[s.radio]||'radio program';
- $('tRadio').textContent=(s.tci?'Radio: '+rn:(s.radio?rn+' - waiting':'Radio: none'))+(s.radio_multi?' ['+s.radio_owner+']':'');$('dRadio').className='dot'+(s.tci?' on':'');
+ const dv=(s.tci_device||'').trim(),rnd=(dv&&dv.toLowerCase()!==rn.toLowerCase()&&!rn.toLowerCase().includes(dv.toLowerCase()))?rn+' ('+dv+')':rn;
+ $('tRadio').textContent=(s.tci?'Radio: '+rnd:(s.radio?rn+' - waiting':'Radio: none'))+(s.radio_multi?' ['+s.radio_owner+']':'');$('dRadio').className='dot'+(s.tci?' on':'');
  {const fr=s.flex&&s.flex.radio,fi=fr&&fr.info||{},ft=[fi.name,fi.model,fi.callsign].filter(Boolean).join(' ');
   const fok=!!(fr&&fr.state==='registered');
   $('bFlex').style.display=(s.flex&&fr)?'':'none';$('bFlex').firstChild.className='dot'+(fok?' on':'');
   $('tFlex').textContent='Flex: '+(fok?(ft||fr.ip||'connected'):((fr&&fr.state)||'off')+(fr&&fr.ip&&fr.ip!=='auto'?' '+fr.ip:''));
   const ar=s.active_radio,both=s.tci&&fr&&fr.state==='registered';
-  $('bActive').style.display=both&&ar?'':'none';$('bActive').textContent='Amp follows: '+(ar==='flex'?'Flex':rn);}
+  $('bActive').style.display=both&&ar?'':'none';$('bActive').textContent='Amp follows: '+(ar==='flex'?'Flex':rn);
+  if(!s.tci&&fok){$('tRadio').textContent='Radio: FlexRadio';$('dRadio').className='dot on';}}   // only the Flex is in use: not "none"
  $('bMode').textContent=(m.amp_power&&m.amp_power!=='ON')?m.amp_power:(m.amp_mode||'--');
- $('hFreq').textContent=m.amp_freq||'---';const bw=$('bFollow');if(m.amp_following===0&&/!/.test(m.amp_freq_line||'')){bw.textContent='Amp frequency: '+m.amp_freq_line;bw.classList.add('show');}else bw.classList.remove('show');
+ $('hFreq').textContent=m.amp_freq||'---';const bw=$('bFollow');if(m.amp_following===0&&/!/.test(m.amp_freq_line||'')){bw.textContent='Amp frequency: '+m.amp_freq_line;bw.classList.add('warn');}else{bw.textContent='Amp frequency: '+(m.amp_freq_line||'---')+(m.amp_following===1?'  (follows the radio)':'');bw.classList.remove('warn');}
  const bf=$('bFault');if(m.amp_fault){bf.textContent='FAULT: '+(m.amp_fault_text||m.amp_fault);bf.classList.add('show');}else bf.classList.remove('show');
  const bn=$('bNoAnt');if(m.noant==1){bn.textContent=m.noant_text||'ANTENNA?';bn.classList.add('show');}else bn.classList.remove('show');
  {const ba=$('bAmpDown');if(s.amp===false&&!s.dry_run&&!amp_busy){$('tAmpDown').textContent='Amplifier not answering at '+(s.amp_ip||'?')+'.';ba.classList.add('show');}else if(!amp_busy)ba.classList.remove('show');}
@@ -2176,6 +2324,15 @@ class Bridge:
         self.dg_slider_t = 0.0
         self.dg_query_t = 0.0
         self.dg_last_tx = False
+        # Auto ID: a recorded ID played through the radio program (Thetis recorder slot, CAT ZZJP)
+        self.autoid = clean_autoid(self.settings.get("autoid"))
+        self.autoid_ver = 0           # raised whenever the schedule changes, so the waiting loop looks again
+        self.autoid_last_t = 0.0      # when the last ID was sent
+        self.autoid_msg = "waiting for the first ID" if self.autoid["enabled"] else "off"
+        self.autoid_busy = False
+        self.autoid_try_t = 0.0       # when a button press last tried an ID (to ignore repeat presses)
+        self.autoid_support = None    # does the radio program understand ZZJP? None = not asked yet
+        self.last_tx_t = 0.0          # when the radio last transmitted (for "only after a transmission")
         self.dg_clamp_t = 0.0
         self.dg_over_since = None     # when measured over-drive began (raw, before the spike filter)
         self.dg_hot_t = 0.0           # last time over-drive was confirmed (lasted longer than a short peak)
@@ -2200,6 +2357,8 @@ class Bridge:
         self.cat_replies = {}         # Thetis CAT answers via TCI run_cat_ex: code -> (value, time)
         self.cat_events = {}
         self.agc_val = {}
+        self.tci_device = ""          # what the TCI server calls itself ("device:...;" in its greeting)
+        self.tci_protocol = ""
         self.tci_cat_ok = None        # do the knob's CAT commands get through? (run_cat_ex, or NereusSDR's CAT port)
         rp = self.settings.get("radio")
         self.radio_pref = rp if rp in RADIO_KINDS else (getattr(a, "radio", "auto") if getattr(a, "radio", "auto") in RADIO_KINDS else "auto")
@@ -2375,6 +2534,7 @@ class Bridge:
                 self.tci_ws = ws
                 self.tci_ok = True
                 self.last_khz = None          # force resend after reconnect
+                self.tci_device, self.tci_protocol = "", ""
                 self.log("Connected to TCI at %s:%d"
                          % (self.a.tci_host, self.a.tci_port))
                 ws.send_text("tx_sensors_enable:true;")   # radio TX power/SWR
@@ -2421,6 +2581,13 @@ class Bridge:
             name, _, rest = tok.partition(":")
             args = [x.strip() for x in rest.split(",")] if rest else []
             self.log("<- TCI: %s" % tok, verbose=True)
+            if name in ("device", "protocol") and rest:        # the radio program introduces itself when we connect
+                if name == "device" and rest.strip() != self.tci_device:
+                    self.tci_device = rest.strip()
+                    self.log("TCI server says its device is: %s" % self.tci_device)
+                elif name == "protocol":
+                    self.tci_protocol = rest.strip()
+                continue
             try:
                 rx = int(args[0]) if args else None
                 if name == "vfo" and rx == self.a.rx and len(args) >= 3:
@@ -2434,6 +2601,7 @@ class Bridge:
                     self.update_freq()
                 elif name == "trx" and rx == self.a.rx:
                     self.tx = args[1].lower() == "true"
+                    self.last_tx_t = time.time()
                     if self.tx:
                         self.note_radio_activity("thetis")
                     self.key_follow()
@@ -3133,6 +3301,178 @@ class Bridge:
             self.knob_set_mode("vfoa", " (back after %d s)" % r)
 
     # ---- radio TUNE started by the bridge (amp STANDBY first) -------------
+    # ---- Auto ID ---------------------------------------------------------
+    def autoid_next_text(self):
+        if not self.autoid["enabled"]:
+            return "off"
+        t = autoid_next_mark(self.autoid, time.time())
+        return time.strftime("%H:%M", time.localtime(t))
+
+    def autoid_loop(self):
+        """wait for the next ID time (to the second), then send the ID"""
+        done_mark = 0.0
+        while not self.stop.is_set():
+            cfg = self.autoid
+            if not cfg["enabled"]:
+                self.stop.wait(0.5)
+                continue
+            ver = self.autoid_ver
+            mark = autoid_next_mark(cfg, max(time.time(), done_mark))
+            fire = mark - cfg["lead_ms"] / 1000.0
+            while not self.stop.is_set() and ver == self.autoid_ver and time.time() < fire:
+                self.stop.wait(max(0.005, min(0.25, fire - time.time())))
+            if self.stop.is_set() or ver != self.autoid_ver or not self.autoid["enabled"]:
+                continue
+            done_mark = mark
+            ok, msg = self.send_id("schedule")
+            self.log("Auto ID %s: %s" % ("sent" if ok else "not sent", msg))
+
+    def send_id(self, reason="now"):
+        """play the ID slot through the radio program. reason: "schedule" (checks apply) or "now" (a button)"""
+        cfg = self.autoid
+        if self.autoid_busy:
+            return False, "an ID is already being sent"
+        if reason == "now":
+            if time.time() - self.autoid_try_t < 5.0:
+                return False, "ignored: the ID button was pressed again within 5 seconds"
+            self.autoid_try_t = time.time()
+        if not self.tci_ok:
+            self.autoid_msg = "no radio program connected"
+            return False, self.autoid_msg
+        if self.radio_kind == "nereus":
+            self.autoid_msg = "needs Thetis or SDR-VST3 (NereusSDR has no recorder slots)"
+            return False, self.autoid_msg
+        busy = self.tx or self.tune_active or self.bridge_tune
+        if busy and (reason == "now" or cfg["skip_busy"]):
+            self.autoid_msg = "skipped: the radio is transmitting"
+            return False, self.autoid_msg
+        if reason == "schedule" and cfg["only_if_tx"] and self.last_tx_t <= self.autoid_last_t:
+            self.autoid_msg = "skipped: no transmission since the last ID"
+            return False, self.autoid_msg
+        self.autoid_busy = True
+        try:
+            cmd = "ZZJP%d0%03d0%+03d" % (cfg["rx"], cfg["slot"], cfg["gain_db"])
+            ev = threading.Event()
+            t0 = time.time()
+            self.cat_events["ZZJP"] = ev
+            try:
+                if not self.tci_cat(cmd):
+                    self.autoid_msg = "could not reach the radio program"
+                    return False, self.autoid_msg
+                ev.wait(0.8)
+            finally:
+                self.cat_events.pop("ZZJP", None)
+            r = self.cat_replies.get("ZZJP")
+            if r and r[1] >= t0 and r[0].strip() == "?":
+                self.autoid_msg = ("the radio program refused: it needs the file %s (press Create folder, then Import my recording "
+                                   "or Make a CW ID in Settings > Auto ID), or it is still playing an ID"
+                                   % self.autoid_file_info()["file"])
+                return False, self.autoid_msg
+            self.autoid_last_t = time.time()
+            self.autoid_msg = "ID sent %s (slot %d)" % (time.strftime("%H:%M:%S"), cfg["slot"])
+            return True, "slot %d started at %s" % (cfg["slot"], time.strftime("%H:%M:%S"))
+        finally:
+            self.autoid_busy = False
+
+    def autoid_check(self):
+        """ask the radio program whether it knows the playback command (ZZJP)"""
+        if not self.tci_ok:
+            return False, "No radio program is connected"
+        v = self.cat_query("ZZJP", 1.5)
+        if v is None:
+            self.autoid_support = False
+            return False, "No answer to ZZJP: this Thetis is too old for Auto ID (or it is not Thetis)"
+        if v.strip() == "?":
+            self.autoid_support = False
+            return False, "The radio program does not know ZZJP (it answered ?)"
+        self.autoid_support = True
+        return True, "The radio program understands the ID playback command (%s)" % ("playing now" if v.strip() == "1" else "idle")
+
+    def autoid_file_info(self):
+        """where the ID recording should be and whether it is there (checked on this computer only), cached 2 s"""
+        now = time.time()
+        key = (self.autoid["slot"], self.autoid["folder"])
+        c = getattr(self, "_autoid_fi", None)
+        if c and c[0] == key and now - c[1] < 2.0:
+            return c[2]
+        cat = autoid_cat_folder(self.autoid)
+        path = os.path.join(cat, "slot_%d.wav" % self.autoid["slot"])
+        info = {"folder": cat, "file": path, "folder_ok": os.path.isdir(cat), "file_ok": os.path.isfile(path),
+                "file_text": ""}
+        if info["file_ok"]:
+            try:
+                with open(path, "rb") as f:
+                    info["file_text"] = wav_check(f.read(AUTOID_WAV_MAX + 1))[1]
+            except OSError as e:
+                info["file_text"] = "cannot be read (%s)" % e
+        self._autoid_fi = (key, now, info)
+        return info
+
+    def autoid_write_wav(self, data, replace):
+        """put WAV bytes in the ID slot file (folder made if needed; an existing file is kept unless replace)"""
+        ok, what = wav_check(data)
+        if not ok:
+            return False, what
+        info = self.autoid_file_info()
+        path = info["file"]
+        if os.path.exists(path) and not replace:
+            return False, "slot_%d.wav is already there - nothing was changed" % self.autoid["slot"]
+        tmp = path + ".tmp"
+        try:
+            os.makedirs(info["folder"], exist_ok=True)
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        except OSError as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            return False, "could not write %s (%s)" % (path, e)
+        self._autoid_fi = None
+        self.log("Auto ID: wrote %s (%s)" % (path, what))
+        return True, "Saved %s (%s)" % (path, what)
+
+    def autoid_import(self, data, replace=False):
+        """a WAV file sent from the panel's Import button"""
+        return self.autoid_write_wav(data, replace)
+
+    def autoid_make_cw(self, replace=False):
+        call = self.autoid["call"]
+        if not call:
+            return False, "Type your callsign first (box next to Make a CW ID)"
+        c = self.autoid
+        data = cw_wav_bytes("DE " + call, c["cw_wpm"], c["cw_tone"])
+        ok, msg = self.autoid_write_wav(data, replace)
+        return ok, (("CW ID 'DE %s' made. " % call) + msg) if ok else msg
+
+    def autoid_make_folder(self, open_it=False):
+        info = self.autoid_file_info()
+        try:
+            os.makedirs(info["folder"], exist_ok=True)
+        except OSError as e:
+            return False, "could not create %s (%s)" % (info["folder"], e)
+        self._autoid_fi = None
+        if open_it:
+            try:
+                if os.name == "nt":
+                    os.startfile(info["folder"])
+                elif sys.platform == "darwin":
+                    subprocess.Popen(["open", info["folder"]])
+                else:
+                    subprocess.Popen(["xdg-open", info["folder"]])
+            except OSError as e:
+                return True, "Folder ready: %s (could not open it: %s)" % (info["folder"], e)
+        return True, "Folder ready: %s" % info["folder"]
+
+    def autoid_state(self):
+        c = dict(self.autoid)
+        c.update({"next": self.autoid_next_text(), "msg": self.autoid_msg, "busy": self.autoid_busy,
+                  "support": self.autoid_support,
+                                    "last": time.strftime("%H:%M:%S", time.localtime(self.autoid_last_t)) if self.autoid_last_t else ""})
+        c.update(self.autoid_file_info())
+        return c
+
     def tci_send(self, text):
         ws = self.tci_ws
         if not (ws and self.tci_ok):
@@ -3584,6 +3924,44 @@ class Bridge:
             self.log("Fan minimum speed -> %d" % target)
             a.set("^FC%d;" % target)
             ok, msg = self._confirm("^FC;", "^FC%d; (fan minimum speed %d)" % (target, target))
+        elif name in ("autoid_on", "autoid_off", "autoid_toggle"):
+            want = (name == "autoid_on") or (name == "autoid_toggle" and not self.autoid["enabled"])
+            self.autoid = clean_autoid({"enabled": want}, self.autoid)
+            self.autoid_ver += 1
+            self.save_setting("autoid", self.autoid)
+            self.autoid_msg = ("waiting - next ID %s" % self.autoid_next_text()) if want else "off"
+            ok, msg = True, ("Auto ID ON - next ID at %s" % self.autoid_next_text()) if want else "Auto ID OFF"
+            self.log(msg)
+        elif name == "autoid_set":
+            params = {k: v for k, v in params.items() if k != "folder"} if isinstance(params, dict) else params
+            self.autoid = clean_autoid(params, self.autoid)
+            self._autoid_fi = None
+            self.autoid_ver += 1
+            self.save_setting("autoid", self.autoid)
+            c = self.autoid
+            ok, msg = True, ("Auto ID saved: every %d min from minute %d, slot %d%s" % (
+                c["every_min"], c["offset_min"] % c["every_min"], c["slot"],
+                (" - next ID %s" % self.autoid_next_text()) if c["enabled"] else " (switched off)"))
+        elif name == "autoid_now":
+            threading.Thread(target=lambda: self.log("Auto ID (button): %s" % (self.send_id("now")[1],)),
+                             daemon=True).start()
+            ok, msg = True, "Sending the ID now - see the status line"
+        elif name == "autoid_check":
+            ok, msg = self.autoid_check()
+            fi = self.autoid_file_info()
+            msg += ". " + (("Recording found: %s (%s)" % (fi["file"], fi["file_text"])) if fi["file_ok"] else
+                           "No recording at %s yet (on this computer)" % fi["file"])
+        elif name == "autoid_mkdir":
+            ok, msg = self.autoid_make_folder(False)
+        elif name == "autoid_open":
+            ok, msg = self.autoid_make_folder(True)
+        elif name == "autoid_cw":
+            ok, msg = self.autoid_make_cw(bool(isinstance(params, dict) and params.get("replace")))
+        elif name == "autoid_folder":
+            self.autoid = clean_autoid({"folder": (params or {}).get("folder", "")}, self.autoid)
+            self._autoid_fi = None
+            self.save_setting("autoid", self.autoid)
+            ok, msg = True, "Audio folder: %s" % autoid_cat_folder(self.autoid).rsplit(os.sep, 1)[0]
         elif name in ("log_on", "log_off"):
             if name == "log_on":
                 if not self.a.logfile:
@@ -4469,7 +4847,9 @@ class Bridge:
             "lp_raw": self.lp.raw if self.lp else "",
             "transmitting": self.transmitting(), "msg": self.last_msg,
             "mm": self.mmio_vars(),
+            "autoid": self.autoid_state(),
             "radio": self.radio_kind or "", "radio_pref": self.radio_pref,
+            "tci_device": self.tci_device, "tci_protocol": self.tci_protocol,
             "radio_name": RADIO_NAMES.get(self.radio_kind, ""), "cat_via": self.cat_via,
             "cat_link": bool(self.cat_link and self.cat_link.connected),
             "applet_skin": self.applet_skin,
@@ -4542,6 +4922,10 @@ class Bridge:
             "key_text": "SOFT" if self.key_mode == "software" else "HW",
             "amp_sot": int(self.standby_on_tune),
             "amp_sot_text": "ON" if self.standby_on_tune else "OFF",
+            "id_enabled": int(self.autoid["enabled"]),
+            "id_next": self.autoid_next_text(),
+            "id_text": ("ID next %s" % self.autoid_next_text()) if self.autoid["enabled"] else "ID off",
+            "id_msg": self.autoid_msg,
             "amp_freq": self.freq_text(),
             "amp_freq_khz": self.follow_state()[0] or (self.want_khz if self.amp_ok and self.want_khz else 0),
             "amp_follow": self.follow_state()[1],
@@ -4912,11 +5296,20 @@ class Bridge:
             def do_POST(self):
                 # Always read the request body first. Answering (e.g. 403) while the body is
                 # still unread makes Windows reset the connection (WinError 10053/10054).
+                is_wav = urlparse(self.path).path == "/api/autoid_wav"
                 try:
-                    n = max(0, min(int(self.headers.get("Content-Length", "0")), 65536))
+                    n = max(0, min(int(self.headers.get("Content-Length", "0")), AUTOID_WAV_MAX if is_wav else 65536))
                     raw = self.rfile.read(n) if n else b""
                 except (ValueError, OSError):
                     raw = b""
+                if is_wav:
+                    if not self._auth():
+                        return self._send(403, '{"error":"token required"}')
+                    if self.headers.get("X-KPA") != "1":
+                        return self._send(403, '{"error":"missing header"}')
+                    rep = parse_qs(urlparse(self.path).query).get("replace", ["0"])[0] == "1"
+                    ok, msg = bridge.autoid_import(raw, rep)
+                    return self._send(200, json.dumps({"ok": ok, "message": msg}))
                 if urlparse(self.path).path != "/api/cmd":
                     return self._send(404, '{"error":"not found"}')
                 if not self._auth():
@@ -4930,7 +5323,7 @@ class Bridge:
                 except (ValueError, AttributeError):
                     return self._send(400, '{"error":"bad request"}')
                 if str(action) in ("quit_bridge", "restart_bridge", "applet_window", "user_programs", "run_program",
-                                   "open_panel", "radio_hosts") and not self._local():
+                                   "open_panel", "radio_hosts", "autoid_open", "autoid_folder") and not self._local():
                     return self._send(200, json.dumps({"ok": False, "message":
                                       "That can only be done on the bridge computer itself"}))
                 if str(action) == "web_password" and not self._local():
@@ -5075,6 +5468,7 @@ class Bridge:
         threading.Thread(target=self.poll_loop, daemon=True).start()
         threading.Thread(target=self.drive_guard_loop, daemon=True).start()
         threading.Thread(target=self.key_loop, daemon=True).start()
+        threading.Thread(target=self.autoid_loop, daemon=True).start()
         if self.radio_pref == "nereus":
             self.start_cat_link()
         if getattr(self.a, "applet", False) and self.web and not self.a.no_web:
@@ -5098,6 +5492,7 @@ class Bridge:
                 self.lp.stop.set()
             if self.knob:
                 self.knob.stop.set()
+            self.flex_leave()
         except KeyboardInterrupt:
             print("\nStopping.")
             self.stop.set()
@@ -5106,6 +5501,16 @@ class Bridge:
                 self.lp.stop.set()
             if self.knob:
                 self.knob.stop.set()
+            self.flex_leave()
+
+    def flex_leave(self):
+        """give the FlexRadio logins time to leave in order (tuner first, then amp) before the program ends"""
+        try:
+            if self.flex and hasattr(self.flex, "wait_closed"):
+                self.log("Leaving the FlexRadio ...")
+                self.flex.wait_closed(4.0)
+        except Exception as e:
+            self.log("Leaving the FlexRadio: %s" % e)
 
 
 # --------------------------------------------------------------------------
@@ -5136,6 +5541,10 @@ MMIO_VAR_HELP = {
     "amp_fan": "current fan speed, 0 (off) to 5 (all fans, highest speed)",
     "amp_fan_min": "minimum fan speed you have set, 0 to 5",
     "amp_sot": "1 if Standby-on-Tune is switched on",
+    "id_enabled": "1 if Auto ID (the timed station ID played through the radio) is switched on",
+    "id_next": "time of the next Auto ID as text, e.g. 14:10 (or off)",
+    "id_text": "short Auto ID line for a container text item, e.g. ID next 14:10 / ID off",
+    "id_msg": "what the last Auto ID did, as text (sent, skipped and why, refused)",
     "key_soft": "1 when the bridge keys the amp by network command (software key); 0 = hardware KEY IN only",
     "key_text": "text: SOFT or HW (how the amplifier is keyed), for display",
     "amp_freq": "frequency the amp is set to, as text, e.g. 14.025 MHz (read back from the amp)",
@@ -5227,6 +5636,10 @@ MMIO_CMD_HELP = {
     "KPA_OPEN_HELP": "Show this help in the browser (on the bridge computer)",
     "KPA_OPEN_PANEL": "Open the browser panel with all the settings (on the bridge computer)",
     "KPA_OPEN_APPLET": "Open the Applet window",
+    "KPA_ID_NOW": "Auto ID: play the recorded station ID through the radio now (Thetis / SDR-VST3 recorder slot)",
+    "KPA_ID_ON": "Auto ID: switch the timed ID on",
+    "KPA_ID_OFF": "Auto ID: switch the timed ID off",
+    "KPA_ID_TOGGLE": "Auto ID: switch the timed ID on / off",
     "KPA_TAKE_CONTROL": "Make THIS computer the one in control (press twice within 5 s; drops the computer in control, amp goes to STANDBY, even while transmitting)",
 }
 for _i in range(1, USER_PROGRAMS_MAX + 1):
@@ -5848,6 +6261,40 @@ def help_sections():
         _NOTE("The CAT functions use Thetis' TCI command `run_cat_ex`. If Settings says 'Thetis does not run CAT "
               "commands over TCI', update Thetis. MOX on a knob button really transmits; it is refused while "
               "the 'no antenna?' warning shows."),
+    ]))
+    S.append(("autoid", "Auto ID (timed station ID)", [
+        _P("The bridge can play a recording of your station ID through the radio on a schedule, for example "
+           "at :00, :10, :20 and so on of every hour. It works with **Thetis** (and with SDR-VST3 if it accepts "
+           "the same command; use **Check my Thetis** to find out). It does not work with NereusSDR or FlexRadio."),
+        _P("**How it works.** Thetis has 128 recorder slots. Slot N is the file `slot_N.wav` in the folder "
+           "`cat` inside Thetis' audio folder (normally `Music\\Thetis\\cat`). At the chosen time the bridge sends "
+           "the Thetis playback command (CAT ZZJP, through the TCI link). Thetis keys the radio itself while "
+           "the recording plays (its setting **Playback causes MOX**, on by default) and releases it at the end. "
+           "The amplifier follows the radio as usual."),
+        _OL("Open **Settings**, section **Auto ID**. Press **Create folder** (it makes the `cat` folder; **Open "
+            "folder** shows it). Then either press **Import my recording...** and pick your ID as a WAV file (the "
+            "bridge saves it as `slot_1.wav`), or type your callsign and press **Make a CW ID** to have the bridge "
+            "make a Morse recording of `DE` and your callsign (speed and tone are adjustable). A recording that is "
+            "already there is never replaced without asking. If your Thetis audio folder is not the normal "
+            "`Music\\Thetis`, type its path in the **Thetis audio folder** box (on the bridge computer only).",
+            "In the same section choose how often (every 1 to 60 minutes) and "
+            "from which minute of the hour, the slot number and, if needed, a gain in dB.",
+            "Press **Check my Thetis**. It says whether your Thetis knows the playback command.",
+            "With a dummy load, press **Send ID now** to hear and see one ID. Then tick **Auto ID on**."),
+        _P("These buttons work on the computer where the bridge runs. If Thetis runs on another computer, copy the "
+           "`slot_N.wav` file there by hand (the panel shows where it should go). Recordings must be plain "
+           "uncompressed WAV files under 60 seconds (MP3 and M4A will not do)."),
+        _UL("**Only if the radio transmitted since the last ID** (default on): nothing is sent when you have not "
+            "been on the air.",
+            "**Skip if the radio is transmitting** (default on): the ID waits for the next time.",
+            "**Start early**: begin a little before the exact time to allow for the radio's keying delay.",
+            "The ID time follows this computer's clock, so keep it set by Internet time."),
+        _P("**Container buttons.** The Thetis button strings `KPA_ID_NOW` (play the ID now) and `KPA_ID_TOGGLE` "
+           "(Auto ID on / off; also `KPA_ID_ON` and `KPA_ID_OFF`) work like the other button strings in "
+           "section {sec:buttons}. The ready-made windows can show the buttons **ID NOW** and **AUTO ID**. "
+           "The Thetis variables `id_enabled`, `id_next`, `id_text` and `id_msg` can be shown in a Text Overlay."),
+        _NOTE("An automatic transmission is still your transmission. Use it only on a frequency you are entitled "
+              "to use, and follow the ID rules of your licence. No warranty, use at your own risk."),
     ]))
     S.append(("poweron", "10. Powering the amplifier on remotely", [
         _P("A sleeping KPA1500 cannot be woken by an ordinary command. The bridge sends a "
@@ -7077,6 +7524,36 @@ background:color-mix(in srgb,var(--bg) 70%,var(--card))}
   <label>Size limit <select id="d_logmax"><option value="1">1 MB</option><option value="2">2 MB</option><option value="5">5 MB</option><option value="10">10 MB</option></select></label>
   <span id="d_logstat" class="small"></span>
  </div>
+ <div class="dh">Auto ID (timed station ID, Thetis / SDR-VST3)</div>
+ <div class="drow">
+  <label><input type="checkbox" id="d_idon"> Auto ID on</label>
+  <label>Every <select id="d_idevery"><option>1</option><option>2</option><option>3</option><option>5</option><option>10</option><option>15</option><option>20</option><option>30</option><option>60</option></select> min</label>
+  <label>at minute <input type="number" id="d_idoff" min="0" max="59" style="width:4.2em"></label>
+  <label>Recorder slot <input type="number" id="d_idslot" min="1" max="128" style="width:4.6em"></label>
+  <label>Gain dB <input type="number" id="d_idgain" min="-70" max="70" style="width:4.4em"></label>
+  <label>Start early (ms) <input type="number" id="d_idlead" min="0" max="3000" step="50" style="width:5.2em"></label>
+ </div>
+ <div class="drow">
+  <label><input type="checkbox" id="d_idtx"> Only if the radio transmitted since the last ID</label>
+  <label><input type="checkbox" id="d_idbusy"> Skip if the radio is transmitting</label>
+ </div>
+ <div class="drow">
+  <button id="d_idnow">Send ID now</button><button id="d_idcheck">Check my Thetis</button>
+  <span id="d_idstat" class="small"></span>
+ </div>
+ <div class="drow">
+  <button id="d_idmk">Create folder</button><button id="d_idopen">Open folder</button>
+  <button id="d_idimp">Import my recording...</button><input type="file" id="d_idfile" accept=".wav,audio/wav,audio/x-wav" style="display:none">
+  <button id="d_idcw">Make a CW ID</button>
+  <label>Callsign <input type="text" id="d_idcall" maxlength="16" style="width:7.5em"></label>
+  <label>Speed <input type="number" id="d_idwpm" min="8" max="35" style="width:3.8em"> wpm</label>
+  <label>Tone <input type="number" id="d_idtone" min="300" max="1200" step="50" style="width:4.6em"> Hz</label>
+ </div>
+ <div class="drow">
+  <label>Thetis audio folder <input type="text" id="d_idfolder" placeholder="normal: Music\Thetis" style="width:24em"></label>
+  <span id="d_idfstat" class="small"></span>
+ </div>
+ <div class="small">The ID is a recording in Thetis' recorder slot (file Music\Thetis\cat\slot_N.wav). Thetis keys the radio itself while it plays. Use a dummy load for the first tests. The buttons above make the folder and the file on the computer where the bridge runs; if Thetis is on another computer, copy the file there by hand.</div>
  <div class="dh">LP-100A wattmeter</div>
  <div class="drow">
   <label>LP-100A port <input type="text" id="d_lpport" list="d_ports" size="9" placeholder="COM5" autocomplete="off"></label>
@@ -7363,6 +7840,8 @@ const TBTN={   // id: [lit label, dark label, lit?, action when lit, action when
  open_panel:['SETTINGS','SETTINGS',null,'open_panel','open_panel','','Opens the bridge panel and its Settings page','SETTINGS (opens the panel)'],
  open_applet:['APPLET','APPLET',null,'applet_window','applet_window','','Opens the Applet window','APPLET (opens the Applet)'],
  open_take:['TAKE CTRL','TAKE CTRL',null,'take_here','take_here','','In Thetis this button makes that computer the one in control (press twice). Here it opens Settings > Radio computers','TAKE CONTROL (this computer)'],
+ idnow:['ID NOW','ID NOW',null,'autoid_now','autoid_now','','Plays your recorded station ID through the radio right now (Thetis / SDR-VST3 recorder slot)','ID NOW (send the ID)'],
+ idauto:['AUTO ID ON','AUTO ID OFF',m=>m.id_enabled==1,'autoid_off','autoid_on','','Switches the timed Auto ID on / off (lit = on)','AUTO ID on / off'],
  gap:['','',null,null,null,'','','(blank space)']};
 const TB_STD=['title','opr','atu','ant','amp','tune','atutune','sot','dummy','key','fault','lpalarm','lpmode','fandn','fanup','open_help','open_panel'];
 const TH={};
@@ -7589,6 +8068,14 @@ function update(s){
   if(document.activeElement!==$('d_thetisoff'))$('d_thetisoff').checked=s.thetis_off!==false;
   if(document.activeElement!==$('d_blockofftx'))$('d_blockofftx').checked=s.block_off_tx!==false;
   const lg=s.log||{};
+  {const a=s.autoid||{};const act=document.activeElement&&document.activeElement.id||'';
+   if(act.indexOf('d_id')!==0||/^d_id(now|check|mk|open|imp|cw)$/.test(act)){
+    $('d_idon').checked=!!a.enabled;$('d_idevery').value=String(a.every_min||10);$('d_idoff').value=a.offset_min||0;
+    $('d_idslot').value=a.slot||1;$('d_idgain').value=a.gain_db||0;$('d_idlead').value=a.lead_ms||0;
+    $('d_idtx').checked=!!a.only_if_tx;$('d_idbusy').checked=!!a.skip_busy;
+    $('d_idcall').value=a.call||'';$('d_idwpm').value=a.cw_wpm||18;$('d_idtone').value=a.cw_tone||700;$('d_idfolder').value=a.folder||'';}
+   $('d_idfstat').textContent=a.file_ok?('Recording found: '+a.file+' ('+a.file_text+')'):((a.folder_ok?'Folder is there, but no recording yet: ':'No folder yet: ')+(a.file||'')+' - use Import my recording or Make a CW ID');
+   $('d_idstat').textContent=(a.enabled?'Next ID '+a.next+'. ':'Off. ')+(a.msg||'')+(a.support===false?' (Thetis does not know the playback command)':a.support===true?' (Thetis supports it)':'');}
   if(document.activeElement!==$('d_log'))$('d_log').checked=!!lg.log_enabled;
   if(document.activeElement!==$('d_logmax'))$('d_logmax').value=String(lg.log_max_mb||2);
   $('d_logstat').textContent=lg.log_enabled?('log '+lg.log_kb+' KB of '+lg.log_max_mb+' MB ('+lg.log_file+')'):(lg.log_file?'log file is OFF':'no log file name set');}
@@ -7759,7 +8246,7 @@ $('d_pwdel').addEventListener('click',()=>{if(confirm('Remove the panel password
 function tbSmall(txt,label,fn){const b=document.createElement('button');b.type='button';b.textContent=txt;
  b.setAttribute('aria-label',label);b.title=label;b.addEventListener('click',fn);return b;}
 const EDIT={
- tb:{key:'',state:'thetis_buttons',std:TB_STD.concat(['open_applet','open_take']),act:'thetis_buttons',name:id=>TBTN[id]&&TBTN[id][7],needs:id=>TBTN[id]&&TBTN[id][5],
+ tb:{key:'',state:'thetis_buttons',std:TB_STD.concat(['open_applet','open_take','idnow','idauto']),act:'thetis_buttons',name:id=>TBTN[id]&&TBTN[id][7],needs:id=>TBTN[id]&&TBTN[id][5],
   tip:id=>TBTN[id]&&TBTN[id][6],box:'d_tb',hid:'d_tbhid',title:'d_tbtitle',defTitle:'KPA1500 {ver} Controls',cols:true},
  kw:{key:'',state:'thetis_knobwin',std:KW_STD,act:'thetis_knobwin',name:id=>KWITEM[id]&&KWITEM[id][0],needs:id=>'',
   tip:id=>'',box:'d_kw',hid:'d_kwhid',title:'d_kwtitle',defTitle:'FlexControl Knob {ver}',cols:false},
@@ -7851,6 +8338,27 @@ $('d_confirm').addEventListener('change',e=>send(e.target.checked?'confirm_off_o
 $('d_thetisoff').addEventListener('change',e=>send(e.target.checked?'thetis_off_on':'thetis_off_off'));
 $('d_blockofftx').addEventListener('change',e=>{if(!e.target.checked&&!confirm('Allow power OFF even while transmitting? Use only for emergencies such as a radio stuck in transmit.')){e.target.checked=true;return;}send(e.target.checked?'block_off_tx_on':'block_off_tx_off');});
 $('d_log').addEventListener('change',e=>send(e.target.checked?'log_on':'log_off'));
+function idSave(){send('autoid_set',{enabled:$('d_idon').checked,every_min:+$('d_idevery').value,offset_min:+$('d_idoff').value,
+ slot:+$('d_idslot').value,gain_db:+$('d_idgain').value,lead_ms:+$('d_idlead').value,only_if_tx:$('d_idtx').checked,skip_busy:$('d_idbusy').checked,
+ call:$('d_idcall').value,cw_wpm:+$('d_idwpm').value,cw_tone:+$('d_idtone').value});}
+['d_idon','d_idevery','d_idoff','d_idslot','d_idgain','d_idlead','d_idtx','d_idbusy','d_idcall','d_idwpm','d_idtone'].forEach(id=>$(id).addEventListener('change',idSave));
+$('d_idfolder').addEventListener('change',e=>send('autoid_folder',{folder:e.target.value}));
+$('d_idmk').addEventListener('click',()=>send('autoid_mkdir'));
+$('d_idopen').addEventListener('click',()=>send('autoid_open'));
+$('d_idcw').addEventListener('click',()=>{const a=(S&&S.autoid)||{};
+ if(!$('d_idcall').value.trim()){say('Type your callsign in the box first',false);return;}
+ if(a.file_ok&&!confirm('A recording already exists for slot '+a.slot+'. Replace it with a CW ID?'))return;
+ idSave();send('autoid_cw',{replace:!!a.file_ok});});
+$('d_idimp').addEventListener('click',()=>$('d_idfile').click());
+$('d_idfile').addEventListener('change',async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
+ if(f.size>8*1024*1024){say('That file is too big (limit 8 MB)',false);return;}
+ const a=(S&&S.autoid)||{};
+ if(a.file_ok&&!confirm('A recording already exists for slot '+a.slot+'. Replace it with '+f.name+'?'))return;
+ say('Sending '+f.name+' to the bridge...',true);
+ try{const r=await fetch('/api/autoid_wav'+(Q?Q+'&':'?')+'replace='+(a.file_ok?1:0),{method:'POST',headers:{'Content-Type':'application/octet-stream','X-KPA':'1'},body:await f.arrayBuffer()});
+  const j=await r.json();say(j.message||j.error,j.ok);}catch(x){say('Upload failed: '+x,false);} await refresh();});
+$('d_idnow').addEventListener('click',()=>send('autoid_now'));
+$('d_idcheck').addEventListener('click',()=>send('autoid_check'));
 $('d_logmax').addEventListener('change',e=>send('log_limit',{mb:+e.target.value}));
 $('d_showall').addEventListener('click',()=>{L.hidden={};changed();});
 $('d_export').addEventListener('click',()=>{const t=$('d_json');t.value=JSON.stringify(L);t.focus();t.select();});
@@ -7928,7 +8436,7 @@ const mk=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!==u
 const Q=location.search;
 async function api(a,p){const r=await fetch('/api/cmd'+Q,{method:'POST',headers:{'Content-Type':'application/json','X-KPA':'1'},body:JSON.stringify({action:a,params:p||{}})});return r.json();}
 async function state(){const r=await fetch('/api/state'+Q,{cache:'no-store'});return r.json();}
-const BUILTIN=[['opr','OPERATE / STANDBY'],['atu','ATU IN / BYP'],['ant','ANT 1 / 2'],['amp','AMP ON / OFF'],['tune','TUNE (radio)'],['atutune','ATU TUNE'],['sot','SoT'],['key','KEY soft / hw'],['dummy','DUMMY OK'],['fault','FAULT clear'],['lpalarm','LP ALARM (LP)'],['lpmode','LP MODE (LP)'],['fandn','FAN -'],['fanup','FAN +']];
+const BUILTIN=[['opr','OPERATE / STANDBY'],['atu','ATU IN / BYP'],['ant','ANT 1 / 2'],['amp','AMP ON / OFF'],['tune','TUNE (radio)'],['atutune','ATU TUNE'],['sot','SoT'],['key','KEY soft / hw'],['dummy','DUMMY OK'],['fault','FAULT clear'],['lpalarm','LP ALARM (LP)'],['lpmode','LP MODE (LP)'],['fandn','FAN -'],['fanup','FAN +'],['idnow','ID NOW (send the ID)'],['idauto','AUTO ID on / off']];
 const TMN={status:'Status line',freq:'AMP frequency + RX level line',fwd:'Forward power bar',swr:'SWR bar',drive:'Drive bar',refl:'Refl / gain / drive-from line',pa:'PA temp / volts / amps / fan line',fault:'Fault / Stby-on-Tune line',lpp:'LP-100A power bar',lps:'LP-100A SWR bar',lptext:'LP-100A R / X / Z / RL line'};
 const OPEN=[['open_help','HELP (opens the help)'],['open_panel','SETTINGS (opens this page)'],['open_applet','APPLET (opens the Applet)'],['open_take','TAKE CONTROL (Thetis button, press twice)']];
 let ST=null;
@@ -8322,9 +8830,12 @@ def selftest():
         first = ""
     check("bridge asks the radio for TX sensors (tx_sensors_enable:true;)",
           first == "tx_sensors_enable:true;")
-    thetis.send_text("protocol:esdr,2.0;ready;vfo:0,0,14025000;"
+    thetis.send_text("protocol:esdr,2.0;device:SDR-VST3;ready;vfo:0,0,14025000;"
                      "vfo:0,1,14025000;split_enable:0,false;tune:0,false;")
     check("20m VFO sent to amp as ^FR14025;", wait_for(lambda: amp.freq == 14025))
+    check("the TCI server's device name is kept (the applet shows it next to Thetis)",
+          bridge.tci_device == "SDR-VST3" and bridge.state_dict().get("tci_device") == "SDR-VST3"
+          if hasattr(bridge, "state_dict") else bridge.tci_device == "SDR-VST3")
     thetis.send_text("vfo:0,0,7150000;")
     check("QSY to 7.150 MHz -> ^FR07150;", wait_for(lambda: amp.freq == 7150))
     check("amp frequency read back (^FR;): 7.150 MHz, following the radio",
@@ -8536,6 +9047,125 @@ def selftest():
     bridge.do_action("radio_tune_stop")
     wait_for(lambda: not bridge.tune_active, 4)
     bridge.do_action("sot_on")
+
+    print("-- Auto ID (timed station ID played from a recorder slot) --")
+    t14 = 1796000000 - (1796000000 % 3600) + 3 * 60 + 20          # hh:03:20 (UTC)
+    check("schedule: every 10 min from :00, at hh:03:20 the next ID is hh:10:00",
+          autoid_next_mark(clean_autoid({"every_min": 10, "offset_min": 0}), t14) == t14 - 200 + 600)
+    check("schedule: every 10 min from minute 5 gives hh:05:00",
+          autoid_next_mark(clean_autoid({"every_min": 10, "offset_min": 5}), t14) == t14 - 200 + 300)
+    check("schedule: once an hour at :10 from hh:10:30 is the next hour",
+          autoid_next_mark(clean_autoid({"every_min": 60, "offset_min": 10}), t14 + 7 * 60 + 10) == t14 - 200 + 3600 + 600)
+    check("schedule: a mark on the exact second is not repeated (next one is 10 min later)",
+          autoid_next_mark(clean_autoid({"every_min": 10, "offset_min": 0}), t14 - 200 + 600) == t14 - 200 + 1200)
+    c_ = clean_autoid({"slot": 999, "rx": 5, "gain_db": -300, "every_min": 7, "offset_min": 99, "lead_ms": -4,
+                       "enabled": "yes", "only_if_tx": "0"})
+    check("settings are kept inside safe limits (bad values corrected, every 7 refused)",
+          c_["slot"] == 128 and c_["rx"] == 2 and c_["gain_db"] == -70 and c_["every_min"] == 10
+          and c_["offset_min"] == 59 and c_["lead_ms"] == 0 and c_["enabled"] is True and c_["only_if_tx"] is False)
+    ok_, msg_ = bridge.do_action("autoid_set", {"slot": 3, "every_min": 20, "offset_min": 10, "gain_db": -6,
+                                                "enabled": True, "only_if_tx": False})
+    st_ = bridge.autoid_state()
+    check("Auto ID settings saved and shown in the state and the Thetis variables",
+          ok_ and bridge.settings.get("autoid", {}).get("slot") == 3 and st_["every_min"] == 20
+          and bridge.mmio_vars()["id_enabled"] == 1 and bridge.mmio_vars()["id_next"] == st_["next"]
+          and bridge.mmio_vars()["id_text"].startswith("ID next "))
+    ok_, msg_ = bridge.do_action("autoid_toggle")
+    check("Auto ID toggle (the container button) switches it off and on again",
+          ok_ and bridge.mmio_vars()["id_enabled"] == 0 and bridge.mmio_vars()["id_text"] == "ID off"
+          and bridge.do_action("autoid_toggle")[0] and bridge.mmio_vars()["id_enabled"] == 1)
+    check("Thetis button strings reach the Auto ID actions",
+          MMIO_COMMANDS["KPA_ID_NOW"] == "autoid_now" and MMIO_COMMANDS["KPA_ID_TOGGLE"] == "autoid_toggle")
+    bridge.last_tx_t, bridge.autoid_last_t = 0.0, 0.0
+    ok_, msg_ = bridge.send_id("schedule")
+    check("scheduled ID is skipped when the radio has not transmitted since the last ID (option on)",
+          not ok_ and "no transmission" in msg_) if bridge.autoid["only_if_tx"] else None
+    bridge.do_action("autoid_set", {"slot": 3, "gain_db": -6, "only_if_tx": False})
+    thetis.sock.settimeout(0.3)
+    bridge.autoid_try_t = 0.0
+    ok_, msg_ = bridge.send_id("now")
+    check("ID now: the playback command ZZJP for slot 3 (gain -6 dB) goes to the radio program",
+          ok_ and tci_got("run_cat_ex:ZZJP100030-06;"))
+    ok_, msg_ = bridge.send_id("now")
+    check("a second ID NOW press within 5 seconds is ignored (no second ID)",
+          not ok_ and "pressed again" in msg_)
+    bridge.autoid_try_t = 0.0
+    threading.Timer(0.25, lambda: thetis.send_text("run_cat_ex:ZZJP100030-06;,?;")).start()
+    ok_, msg_ = bridge.send_id("now")
+    check("a refusal (?) from the radio program is reported and says to create the cat folder and slot_3.wav",
+          not ok_ and "slot_3.wav" in msg_ and "cat" in msg_)
+    bridge.autoid_try_t = 0.0
+    bridge.tx = True
+    ok_, msg_ = bridge.send_id("now")
+    bridge.tx = False
+    check("no ID while the radio is transmitting", not ok_ and "transmitting" in msg_)
+    bridge.do_action("autoid_off")
+
+    print("-- Auto ID helpers: folder, CW recording, import --")
+    import tempfile
+    import shutil
+    tdir = tempfile.mkdtemp(prefix="kpa_idtest_")
+    cw = cw_wav_bytes("DE KW4EX", 18, 700)
+    okw, txtw = wav_check(cw)
+    check("a CW ID recording is a valid mono 16-bit WAV of a sensible length",
+          okw and "mono" in txtw and "16-bit" in txtw and 3.0 < float(txtw.split(" s")[0]) < 15.0)
+    check("a dash is longer than a dot in the CW recording",
+          len(cw_wav_bytes("T", 20, 700)) > len(cw_wav_bytes("E", 20, 700)))
+    check("a file that is not a WAV is refused with a plain reason",
+          not wav_check(b"ID3\x03\x00 not a wav at all")[0] and "not a plain WAV" in wav_check(b"junk")[1])
+    ok_, msg_ = bridge.do_action("autoid_set", {"folder": os.path.join(tdir, "evil"), "call": "kw4ex", "cw_wpm": 99})
+    check("the panel's save cannot change the audio folder (only its own folder box can); callsign upper-cased, speed limited",
+          bridge.autoid["folder"] == "" and bridge.autoid["call"] == "KW4EX" and bridge.autoid["cw_wpm"] == 35)
+    bridge.do_action("autoid_set", {"cw_wpm": 18})
+    ok_, msg_ = bridge.do_action("autoid_folder", {"folder": tdir})
+    st_ = bridge.autoid_state()
+    check("a different Thetis audio folder can be set; the cat folder is inside it",
+          ok_ and st_["folder"] == os.path.join(tdir, "cat") and not st_["folder_ok"] and not st_["file_ok"])
+    ok_, msg_ = bridge.do_action("autoid_mkdir")
+    check("Create folder makes the cat folder", ok_ and os.path.isdir(os.path.join(tdir, "cat")) and bridge.autoid_state()["folder_ok"])
+    bridge.do_action("autoid_set", {"call": ""})
+    ok_, msg_ = bridge.do_action("autoid_cw", {})
+    check("Make a CW ID asks for a callsign first", not ok_ and "callsign" in msg_)
+    bridge.do_action("autoid_set", {"call": "kw4ex"})
+    ok_, msg_ = bridge.do_action("autoid_cw", {})
+    st_ = bridge.autoid_state()
+    check("Make a CW ID writes slot_3.wav and the panel state shows it (with its length)",
+          ok_ and os.path.isfile(os.path.join(tdir, "cat", "slot_3.wav")) and st_["file_ok"] and " s," in st_["file_text"])
+    before_ = open(os.path.join(tdir, "cat", "slot_3.wav"), "rb").read()
+    ok_, msg_ = bridge.do_action("autoid_cw", {})
+    check("an existing recording is not replaced unless asked",
+          not ok_ and "already there" in msg_ and open(os.path.join(tdir, "cat", "slot_3.wav"), "rb").read() == before_)
+    ok_, msg_ = bridge.autoid_import(b"not a wav", True)
+    check("importing a file that is not a WAV is refused and changes nothing",
+          not ok_ and open(os.path.join(tdir, "cat", "slot_3.wav"), "rb").read() == before_)
+    other_ = cw_wav_bytes("73", 25, 600)
+    ok_, msg_ = bridge.autoid_import(other_, False)
+    check("importing over an existing recording needs the replace flag", not ok_)
+    ok_, msg_ = bridge.autoid_import(other_, True)
+    check("... and with the flag the recording is replaced",
+          ok_ and open(os.path.join(tdir, "cat", "slot_3.wav"), "rb").read() == other_
+          and not os.path.exists(os.path.join(tdir, "cat", "slot_3.wav.tmp")))
+    try:
+        rq = urllib.request.Request(base + "/api/autoid_wav?replace=1", cw, {"X-KPA": "1"}, method="POST")
+        with urllib.request.urlopen(rq, timeout=3) as r:
+            j_ = json.loads(r.read())
+    except Exception as e_:
+        j_ = {"ok": False, "message": str(e_)}
+    check("the panel's Import upload (POST /api/autoid_wav) saves the file",
+          j_.get("ok") and open(os.path.join(tdir, "cat", "slot_3.wav"), "rb").read() == cw)
+    try:
+        urllib.request.urlopen(urllib.request.Request(base + "/api/autoid_wav", cw, {}, method="POST"), timeout=3)
+        code_ = 200
+    except urllib.error.HTTPError as e_:
+        code_ = e_.code
+    check("an upload without the X-KPA header is rejected (cross-site protection)", code_ == 403)
+    ok_, msg_ = bridge.do_action("autoid_check")
+    check("Check my Thetis also says whether the recording is there", "Recording found" in msg_)
+    bridge.do_action("autoid_folder", {"folder": ""})
+    shutil.rmtree(tdir, ignore_errors=True)
+    check("the audio folder setting can be cleared again (back to the normal Music\\Thetis)",
+          bridge.autoid["folder"] == "" and autoid_cat_folder(bridge.autoid).endswith(os.path.join("Thetis", "cat")))
+    bridge.do_action("autoid_set", {"call": ""})
 
     print("-- Thetis Controls button order --")
     ok_, msg_ = bridge.do_action("thetis_buttons", {"order": ["tune", "gap", "opr", "bogus", "opr", "fanup"], "columns": 9})
