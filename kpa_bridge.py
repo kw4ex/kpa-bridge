@@ -204,6 +204,7 @@ import json
 import math
 import os
 import re
+import shutil
 import socket
 import struct
 import subprocess
@@ -216,7 +217,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "3.0go"
+VERSION = "3.0gp"
 BUILD_DATE = "2026-11-24"
 
 # Flex part (v3.0): shows the KPA1500 to FlexRadio SmartSDR as a PGXL amplifier and TGXL tuner.
@@ -552,6 +553,31 @@ def autoid_default_folder():
 
 def autoid_cat_folder(cfg):
     return os.path.join((cfg.get("folder") or "").strip() or autoid_default_folder(), "cat")
+
+
+def keep_awake_command(pid, platform=None):
+    """macOS only: the command that keeps the Mac from sleeping while process `pid` is running. The
+    option -s means "while on the power adapter"; on battery the Mac sleeps as usual. None on other systems."""
+    if (platform or sys.platform) != "darwin":
+        return None
+    return [shutil.which("caffeinate") or "/usr/bin/caffeinate", "-s", "-w", str(pid)]
+
+
+def keep_awake_start(log, platform=None):
+    """start the keep-awake helper tied to this program; it ends by itself when the bridge ends"""
+    cmd = keep_awake_command(os.getpid(), platform)
+    if not cmd:
+        log("Keep-awake: this works on a Mac only, nothing done")
+        return None
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        log("Keep-awake: could not start (%s)" % e)
+        return None
+    log("Keep-awake ON: the Mac will not go to sleep while the bridge runs and the Mac is on its power adapter "
+        "(the screen can still turn off; closing the lid still puts it to sleep)")
+    return proc
 
 
 def autoid_next_mark(cfg, now):
@@ -6599,6 +6625,7 @@ SWR %tatg.amp_swr%   TMP %tatg.amp_temp% C   FLT %tatg.amp_fault_text%
             ["Use the LP-100A", "`--lp100-port COM5`  (or set it in the panel)"],
             ["Turn the log file off", "`--no-log`"],
             ["Change the log size limit", "`--log-max-mb 5`"],
+            ["Keep a Mac awake while the bridge runs (on the power adapter)", "`--keep-awake`  (Mac only; **Change KPA Bridge Settings** asks about it)"],
             ["Use JSON to Thetis instead of XML", "`--mmio-format json`  (and set Format (in) to JSON in Thetis)"],
             ["Try with Zeus", "`--tci-port 6060 --dry-run`  (experimental)"],
         ]),
@@ -9167,6 +9194,36 @@ def selftest():
           bridge.autoid["folder"] == "" and autoid_cat_folder(bridge.autoid).endswith(os.path.join("Thetis", "cat")))
     bridge.do_action("autoid_set", {"call": ""})
 
+    print("-- keep the Mac awake (--keep-awake) --")
+    check("keep-awake command on a Mac: caffeinate -s (power adapter) tied to the bridge's process number",
+          keep_awake_command(4242, "darwin")[1:] == ["-s", "-w", "4242"] and keep_awake_command(4242, "darwin")[0].endswith("caffeinate"))
+    check("keep-awake does nothing on Windows and Linux", keep_awake_command(1, "win32") is None and keep_awake_command(1, "linux") is None)
+    logged_ = []
+    check("on Windows or Linux the option only logs that it does nothing",
+          keep_awake_start(logged_.append, "win32") is None and "Mac only" in logged_[0])
+    kdir_ = tempfile.mkdtemp(prefix="kpa_awake_")
+    out_ = os.path.join(kdir_, "args.txt")
+    stub_ = os.path.join(kdir_, "caffeinate")
+    with open(stub_, "w") as f_:
+        f_.write("#!/bin/sh\necho \"$@\" > '%s'\nsleep 1\n" % out_)
+    os.chmod(stub_, 0o755)
+    old_path_ = os.environ.get("PATH", "")
+    os.environ["PATH"] = kdir_ + os.pathsep + old_path_
+    logged_ = []
+    pr_ = keep_awake_start(logged_.append, "darwin")
+    for _ in range(60):
+        if os.path.exists(out_) and open(out_).read().strip():
+            break
+        time.sleep(0.05)
+    os.environ["PATH"] = old_path_
+    check("on a Mac the helper is started with -s -w <this program's number> and the start is logged",
+          pr_ is not None and open(out_).read().split() == ["-s", "-w", str(os.getpid())] and "Keep-awake ON" in logged_[0])
+    if pr_:
+        pr_.wait(5)
+    shutil.rmtree(kdir_, ignore_errors=True)
+    check("the --keep-awake option is off unless asked for",
+          not build_parser().parse_args([]).keep_awake and build_parser().parse_args(["--keep-awake"]).keep_awake)
+
     print("-- Thetis Controls button order --")
     ok_, msg_ = bridge.do_action("thetis_buttons", {"order": ["tune", "gap", "opr", "bogus", "opr", "fanup"], "columns": 9})
     check("button order saved: unknown and repeated buttons dropped, columns limited to 2-6",
@@ -10638,6 +10695,8 @@ def build_parser():
                    help="message terminator for NereusSDR (default none)")
     p.add_argument("--applet", action="store_true",
                    help="also open the Applet window when the bridge starts")
+    p.add_argument("--keep-awake", action="store_true",
+                   help="Mac only: do not let the Mac sleep while the bridge runs (on the power adapter)")
     p.add_argument("--replace", action="store_true",
                    help="if a bridge is already running, close it first and then start this one")
     p.add_argument("--stop-running", action="store_true",
@@ -10805,7 +10864,10 @@ def main():
               "Close the other copy first, or start with --replace to close it for you "
               "(or --lock-port 0 to allow two)." % args.lock_port)
         sys.exit(3)
-    Bridge(args).run()
+    bridge = Bridge(args)
+    if args.keep_awake:
+        bridge.keep_awake_proc = keep_awake_start(bridge.log)
+    bridge.run()
 
 
 # --------------------------------------------------------------------------
