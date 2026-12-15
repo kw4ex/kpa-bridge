@@ -217,7 +217,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "3.0gp"
+VERSION = "3.0h"
 BUILD_DATE = "2026-11-24"
 
 # Flex part (v3.0): shows the KPA1500 to FlexRadio SmartSDR as a PGXL amplifier and TGXL tuner.
@@ -1534,6 +1534,87 @@ class LP100(threading.Thread):
 RADIO_KINDS = ("auto", "thetis", "nereus")
 RADIO_NAMES = {"thetis": "Thetis", "nereus": "NereusSDR"}
 
+# The radio program shows its name in its window title ("SDR-VST3 v6.3.4 x64 ...", "Thetis v2.10.3.12 ...").
+# TCI only says which radio hardware is attached, so on Windows the bridge reads the window title instead.
+RADIO_TITLE_RE = re.compile(r"^\s*(SDR-VST3|Thetis[ -]HL2|Thetis|NereusSDR)\b", re.I)
+RADIO_TITLE_VER_RE = re.compile(r"\bv(\d+(?:\.\d+)+[a-z]?)", re.I)
+RADIO_CANON = {"sdr-vst3": "SDR-VST3", "thetis hl2": "Thetis HL2", "thetis-hl2": "Thetis HL2",
+               "thetis": "Thetis", "nereussdr": "NereusSDR"}
+
+
+def parse_radio_title(title):
+    """(name, version) when a window title looks like a radio program (it must carry a version number,
+    so a folder window called 'Thetis' does not count), else None"""
+    m = RADIO_TITLE_RE.match(title or "")
+    v = RADIO_TITLE_VER_RE.search(title or "")
+    if not m or not v:
+        return None
+    return RADIO_CANON.get(m.group(1).lower(), m.group(1)), v.group(1)
+
+
+def detect_radio_program(titles):
+    """{"name": ..., "version": ...} when exactly one radio program has a window; {} when none;
+    {"multi": [names]} when more than one is open (then nobody can say which one the bridge talks to)"""
+    found = {}
+    for t in titles:
+        r = parse_radio_title(t)
+        if r and r[0] not in found:
+            found[r[0]] = r[1]
+    if len(found) == 1:
+        n = list(found)[0]
+        return {"name": n, "version": found[n]}
+    if found:
+        return {"multi": sorted(found)}
+    return {}
+
+
+def list_window_titles():
+    """titles of the visible windows on this computer (Windows only; elsewhere an empty list)"""
+    if sys.platform != "win32":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        out = []
+        proc = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def cb(hwnd, _lp):
+            if user32.IsWindowVisible(hwnd):
+                n = user32.GetWindowTextLengthW(hwnd)
+                if n > 0:
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    user32.GetWindowTextW(hwnd, buf, n + 1)
+                    out.append(buf.value)
+            return True
+        user32.EnumWindows(proc(cb), 0)
+        return out
+    except Exception:
+        return []
+
+
+def radio_setup_steps(name, what):
+    """what to click in the radio program to switch its TCI server ('tci') or TCP/IP CAT server ('cat') on"""
+    if name == "NereusSDR":
+        return {"tci": "In NereusSDR: File > Settings... > CAT & Network > TCI Server: tick Enable, port 50001.",
+                "cat": "In NereusSDR: File > Settings... > CAT & Network > TCP/IP CAT: tick Enable TCP CAT, "
+                       "CAT 1, port 13013."}[what]
+    n = name or "your radio program"
+    return {"tci": "In %s: Setup > Serial/Network/Midi CAT > Network. Under TCI Server tick 'TCI Server Running' "
+                   "(Bind IP:Port 127.0.0.1:50001), then click OK." % n,
+            "cat": "In %s: Setup > Serial/Network/Midi CAT > Network. Under TCP/IP CAT Server tick "
+                   "'TCP/IP CAT Server Running' (Bind IP:Port 127.0.0.1:13013), then click OK." % n}[what]
+
+
+def port_open(host, port, timeout=1.5):
+    """(True, "") when something accepts a TCP connection there, else (False, reason)"""
+    try:
+        c = socket.create_connection((host, int(port)), timeout=timeout)
+        c.close()
+        return True, ""
+    except (OSError, ValueError) as e:
+        return False, str(e)
+
 
 class CatLink(threading.Thread):
     """TCP connection to a NereusSDR 'TCP/IP CAT' channel. NereusSDR does not have the TCI command
@@ -2070,9 +2151,9 @@ function render(s){
  if(s.version){if(seenVer&&s.version!==seenVer){location.reload();return;}seenVer=s.version;}   // the bridge was updated: load the new page
  S=s;fitSoon();const m=s.mm||{};
  $('bDown').classList.remove('show');document.body.classList.remove('stale');
- const rn={thetis:'Thetis',nereus:'NereusSDR'}[s.radio]||'radio program';
+ const rn=s.radio_name||{thetis:'Thetis',nereus:'NereusSDR'}[s.radio]||'radio program';
  const dv=(s.tci_device||'').trim(),rnd=(dv&&dv.toLowerCase()!==rn.toLowerCase()&&!rn.toLowerCase().includes(dv.toLowerCase()))?rn+' ('+dv+')':rn;
- $('tRadio').textContent=(s.tci?'Radio: '+rnd:(s.radio?rn+' - waiting':'Radio: none'))+(s.radio_multi?' ['+s.radio_owner+']':'');$('dRadio').className='dot'+(s.tci?' on':'');
+ $('tRadio').textContent=(s.tci?'Radio: '+rnd:(s.radio?rn+' - waiting':'Radio: none'))+(s.radio_multi?' ['+s.radio_owner+']':'')+((!s.tci&&s.radio_wait_s>60)?' - see bridge Settings: Radio program check':'');$('dRadio').className='dot'+(s.tci?' on':'');
  {const fr=s.flex&&s.flex.radio,fi=fr&&fr.info||{},ft=[fi.name,fi.model,fi.callsign].filter(Boolean).join(' ');
   const fok=!!(fr&&fr.state==='registered');
   $('bFlex').style.display=(s.flex&&fr)?'':'none';$('bFlex').firstChild.className='dot'+(fok?' on':'');
@@ -2385,6 +2466,9 @@ class Bridge:
         self.agc_val = {}
         self.tci_device = ""          # what the TCI server calls itself ("device:...;" in its greeting)
         self.tci_protocol = ""
+        self._rp_cache = (0.0, {})    # the radio program found by its window title (Windows), see radio_program()
+        self.tci_last_ok = time.time()    # when the TCI link was last up (for the "no radio for a minute" prompt)
+        self.radio_check_result = None    # the last "Check my radio program" result
         self.tci_cat_ok = None        # do the knob's CAT commands get through? (run_cat_ex, or NereusSDR's CAT port)
         rp = self.settings.get("radio")
         self.radio_pref = rp if rp in RADIO_KINDS else (getattr(a, "radio", "auto") if getattr(a, "radio", "auto") in RADIO_KINDS else "auto")
@@ -2559,6 +2643,7 @@ class Bridge:
                                        self.a.tci_path)
                 self.tci_ws = ws
                 self.tci_ok = True
+                self.tci_last_ok = time.time()
                 self.last_khz = None          # force resend after reconnect
                 self.tci_device, self.tci_protocol = "", ""
                 self.log("Connected to TCI at %s:%d"
@@ -2574,6 +2659,7 @@ class Bridge:
                     self.on_tci(msg)
             except Exception as e:
                 if self.tci_ok:
+                    self.tci_last_ok = time.time()
                     self.log("Lost TCI connection: %s" % e)
                     if self.tune_active:
                         self.log("WARNING: TCI lost during TUNE - amp left in "
@@ -3075,8 +3161,129 @@ class Bridge:
         self.log("Frequency %.3f MHz sent to amp" % (khz / 1000.0))
 
     # ---- FlexControl knob ----------------------------------------------------
+    def radio_program(self):
+        """the radio program found by its window title: {"name", "version"}, {} or {"multi": [...]}.
+        Only for a program on this computer (Windows); cached for 8 seconds"""
+        now = time.time()
+        if now - self._rp_cache[0] < 8.0:
+            return self._rp_cache[1]
+        res = {}
+        if not self.thetis_remote():
+            try:
+                res = detect_radio_program(list_window_titles())
+            except Exception:
+                res = {}
+        self._rp_cache = (now, res)
+        return res
+
     def radio_label(self):
+        """what to call the radio program: its window title when that is known (SDR-VST3, Thetis HL2 ...)"""
+        n = self.radio_program().get("name")
+        if n:
+            return n
         return RADIO_NAMES.get(self.radio_kind, "Thetis")
+
+    def radio_check(self):
+        """look at everything the bridge needs from the radio program and say what is wrong and what to click"""
+        rp = self.radio_program()
+        name = rp.get("name") or (RADIO_NAMES.get(self.radio_kind) if self.radio_kind else "")
+        shown = name or "the radio program"
+        host, port = self.a.tci_host, self.a.tci_port
+        items = []
+
+        def add(ok, text, fix=""):
+            items.append({"ok": ok, "text": text, "fix": fix})
+        if self.thetis_remote():
+            add(None, "The radio program runs on another computer (%s), so its window cannot be looked at from here." % host)
+        elif rp.get("name"):
+            add(True, "Found %s %s running on this computer." % (rp["name"], rp["version"]))
+        elif rp.get("multi"):
+            add(None, "More than one radio program is open (%s). The bridge cannot tell which one it talks to: "
+                      "close the ones you do not use." % ", ".join(rp["multi"]))
+        elif sys.platform == "win32":
+            add(False, "No radio program window was found on this computer.", "Start Thetis, SDR-VST3 or NereusSDR first.")
+        else:
+            add(None, "Radio program windows cannot be looked at on this kind of computer.")
+        if self.tci_ok:
+            add(True, "The bridge is connected to %s over TCI (%s:%s)." % (shown, host, port))
+        else:
+            ok, why = port_open(host, port)
+            if ok:
+                add(None, "The TCI port %s:%s is open. The bridge connects within a few seconds: press Check again." % (host, port))
+            else:
+                fix = radio_setup_steps(name, "tci")
+                if self.thetis_remote():
+                    fix += (" The radio program is on another computer: its TCI Bind IP must be that computer's network "
+                            "address (not 127.0.0.1) and its firewall must allow port %s." % port)
+                add(False, "Nothing answers at the TCI port %s:%s (%s). That is why the amp does not follow the "
+                           "frequency and the soft key and the knob do nothing." % (host, port, why or "no answer"), fix)
+        cport = getattr(self.a, "nereus_cat_port", 0)
+        if not self.tci_ok:
+            add(None, "The knob's commands were not tested: the TCI connection comes first.")
+        elif self.tci_cat_ok is True:
+            via = "TCI" if self.cat_via == "tci" else "the TCP/IP CAT port %s:%s" % (self.a.nereus_cat_host, cport)
+            add(True, "The knob's commands (VFO, volume, VOX ...) reach %s through %s." % (shown, via))
+        elif self.tci_cat_ok is None:
+            add(None, "The knob's commands are still being tested: press Check again in a few seconds.")
+        elif not cport:
+            add(False, "The knob's commands go nowhere: the bridge's TCP/IP CAT port is switched off (--nereus-cat-port 0).",
+                "Start the bridge with the CAT port 13013 (the normal setting).")
+        else:
+            ok, why = port_open(self.a.nereus_cat_host, cport)
+            if ok:
+                add(False, "The TCP/IP CAT port %s:%s is open but gave no answer to the bridge's test command." %
+                    (self.a.nereus_cat_host, cport),
+                    "Check that no other program uses that port and that %s listens on 13013, then press Fix what I can." % shown)
+            else:
+                add(False, "The knob's commands go nowhere: %s did not answer them over TCI and nothing answers at the "
+                           "TCP/IP CAT port %s:%s." % (shown, self.a.nereus_cat_host, cport),
+                    radio_setup_steps(name, "cat") + " Then press Fix what I can.")
+        if self.amp_ok:
+            add(True, "The amplifier answers at %s." % self.amp.addr[0])
+        else:
+            add(False, "The amplifier does not answer at %s." % self.amp.addr[0],
+                "Is the amp switched on and on the network? Settings > amp address can look for it.")
+        if self.tci_ok and self.amp_ok:
+            fs = self.follow_state()
+            if fs[1] in ("= radio", "(sent)", ""):
+                add(True, "The amp follows the radio's frequency.")
+            elif fs[1] != "--":
+                add(None, "The amp does not match the radio's frequency yet (%s). Tune the radio a little and press Check again." % fs[1])
+        if self.tci_ok:
+            if self.key_mode == "software":
+                add(True, "Amp keying is SOFTWARE: the bridge keys the amp while the radio transmits.")
+            else:
+                add(None, "Amp keying is HARDWARE: only the KEY IN line keys the amp. The soft key button in the panel "
+                          "switches to software keying.")
+        bad = [i for i in items if i["ok"] is False]
+        summary = "Everything checked is fine." if not bad else \
+            "%d problem%s found - see the list below." % (len(bad), "" if len(bad) == 1 else "s")
+        self.radio_check_result = {"items": items, "summary": summary,
+                                   "when": datetime.datetime.now().strftime("%H:%M:%S"), "program": name}
+        self.log("Radio program check: %s" % summary)
+        return (not bad), summary
+
+    def radio_fix(self):
+        """fix what the bridge itself can (its own settings and links), then check again"""
+        did = []
+        pn = self.radio_program().get("name")
+        if pn and self.radio_pref != "auto" and (self.radio_pref == "nereus") != (pn == "NereusSDR"):
+            old = RADIO_NAMES.get(self.radio_pref, self.radio_pref)
+            self.do_action("radio_set", {"radio": "auto"})
+            did.append("changed the bridge's radio program choice from %s to 'find it automatically' (%s is running)" % (old, pn))
+        if self.tci_ok and self.tci_cat_ok is not True:
+            if getattr(self.a, "nereus_cat_port", 0) and not self.cat_link:
+                self.start_cat_link()
+            self.tci_cat_ok = None
+            self.check_tci_cat()
+            did.append("asked %s the knob's test command again" % self.radio_label())
+        self._rp_cache = (0.0, {})
+        ok, msg = self.radio_check()
+        left = [i for i in self.radio_check_result["items"] if i["ok"] is False]
+        txt = ("Did: " + "; ".join(did) + ". ") if did else "Nothing in the bridge needed changing. "
+        txt += ("Still to do by hand, in the radio program's own settings: see the list." if left else msg)
+        self.radio_check_result["summary"] = txt
+        return ok, txt
 
     def tci_cat(self, cmd):
         """run one Thetis-style CAT command (e.g. ZZSB): Thetis takes it through TCI (run_cat_ex),
@@ -3174,10 +3381,12 @@ class Bridge:
         for i in range(3):
             v = self.cat_query("ZZVN", 1.5)
             if v is not None:
-                if self.radio_kind != "nereus":
-                    self.log("NereusSDR answers CAT commands on %s:%d (version %s) - knob functions available"
-                             % (self.a.nereus_cat_host, self.a.nereus_cat_port, v))
-                self.radio_kind = "nereus"
+                prog = self.radio_program().get("name")
+                kind = "thetis" if prog and prog != "NereusSDR" else "nereus"      # SDR-VST3 also answers on this port
+                if self.radio_kind != kind:
+                    self.log("%s answers CAT commands on %s:%d (version %s) - knob functions available"
+                             % (prog or "NereusSDR", self.a.nereus_cat_host, self.a.nereus_cat_port, v))
+                self.radio_kind = kind
                 self.tci_cat_ok = True
                 return
             time.sleep(1.0)
@@ -4394,6 +4603,10 @@ class Bridge:
             threading.Thread(target=self.check_tci_cat, daemon=True).start()
             ok, msg = True, "Radio program: %s" % ("find it automatically" if r == "auto" else RADIO_NAMES[r])
             self.log(msg)
+        elif name == "radio_check":
+            ok, msg = self.radio_check()
+        elif name == "radio_fix":
+            ok, msg = self.radio_fix()
         elif name == "applet_skin":
             params = params if isinstance(params, dict) else {}
             self.applet_skin = clean_applet_skin(params.get("skin") if "skin" in params else params)
@@ -4876,7 +5089,10 @@ class Bridge:
             "autoid": self.autoid_state(),
             "radio": self.radio_kind or "", "radio_pref": self.radio_pref,
             "tci_device": self.tci_device, "tci_protocol": self.tci_protocol,
-            "radio_name": RADIO_NAMES.get(self.radio_kind, ""), "cat_via": self.cat_via,
+            "radio_name": self.radio_label() if self.radio_kind else "", "cat_via": self.cat_via,
+            "radio_version": self.radio_program().get("version", ""),
+            "radio_wait_s": 0 if self.tci_ok else int(time.time() - self.tci_last_ok),
+            "radio_check": self.radio_check_result,
             "cat_link": bool(self.cat_link and self.cat_link.connected),
             "applet_skin": self.applet_skin,
             "noant": self.noant_state(), "noant_limits": dict(self.noant_limits),
@@ -6712,6 +6928,13 @@ SWR %tatg.amp_swr%   TMP %tatg.amp_temp% C   FLT %tatg.amp_fault_text%
     ]))
     S.append(("trouble", "16. If something goes wrong", [
         _TABLE(["What you see", "Likely cause and fix"], [
+            ["The bridge says the radio program is 'waiting', the amp does not follow the frequency, the soft key or the knob "
+             "does nothing", "Press **Settings > Radio program check > Check my radio program**. It tests the TCI link, the knob's "
+             "TCP/IP CAT link and the amp, and says in plain words what is switched off, with the exact menu path for the program it "
+             "found (SDR-VST3, Thetis, Thetis HL2 or NereusSDR). **Fix what I can** corrects the bridge's own choices and tests again; "
+             "the boxes inside the radio program (**TCI Server Running** and, for the knob with SDR-VST3, **TCP/IP CAT Server "
+             "Running**) you tick yourself. After a minute without a radio the panel offers the check by itself. On Windows the bridge "
+             "reads the radio program's window title, so the panel and the Applet say **SDR-VST3** (or Thetis HL2) instead of Thetis."],
             ["Applet says 'not connected' or the radio badge shows no program", "The radio program's TCI server is off or on a "
              "different port. Thetis: Setup > Serial/Network/Midi CAT > Network > TCI Server Running. NereusSDR: File > "
              "Settings... > CAT & Network > TCI Server, Enable, port 50001."],
@@ -7409,6 +7632,7 @@ background:color-mix(in srgb,var(--bg) 70%,var(--card))}
 <a id="helplink" class="hbtn" href="/help" target="_blank" rel="noopener">Help</a>
 <button id="gear" aria-label="Settings and layout">Settings</button></div>
 <div id="offline">Bridge offline - retrying...</div>
+<div id="rcwarn" style="display:none;margin:6px 10px;padding:6px 10px;border:2px solid var(--warn);border-radius:6px"><span id="rcmsg"></span> <button id="rcgo">Check my radio program</button></div>
 <div id="pwbox"><b>This panel has a password.</b>
  <label>Password <input type="password" id="pw_in" size="14" autocomplete="current-password"></label> <button id="pw_ok" type="button">Open</button>
  <div class="small">Forgot it? Open the panel on the bridge computer itself (<b>http://127.0.0.1:8080</b>) - no password is needed there - then Settings &gt; Panel access &gt; Remove password.</div></div>
@@ -7551,6 +7775,12 @@ background:color-mix(in srgb,var(--bg) 70%,var(--card))}
   <label>Size limit <select id="d_logmax"><option value="1">1 MB</option><option value="2">2 MB</option><option value="5">5 MB</option><option value="10">10 MB</option></select></label>
   <span id="d_logstat" class="small"></span>
  </div>
+ <div class="dh">Radio program check <span class="small">(finds out why the bridge cannot reach Thetis, SDR-VST3 or NereusSDR, and says what to click)</span></div>
+ <div class="drow">
+  <button id="d_rcheck">Check my radio program</button><button id="d_rfix">Fix what I can</button>
+  <span id="d_rcstat" class="small"></span>
+ </div>
+ <div id="d_rcout" class="small" style="white-space:pre-wrap"></div>
  <div class="dh">Auto ID (timed station ID, Thetis / SDR-VST3)</div>
  <div class="drow">
   <label><input type="checkbox" id="d_idon"> Auto ID on</label>
@@ -7965,7 +8195,7 @@ function updateThetis(s){
 }
 
 /* ---------------- rendering ---------------- */
-let editing=false,S=null;
+let editing=false,S=null,rcBusy=false;
 function applySettings(){
  const s=L.settings,root=document.documentElement;
  root.style.setProperty('--s',s.scale);root.style.setProperty('--cell',s.cell);
@@ -8102,6 +8332,11 @@ function update(s){
     $('d_idtx').checked=!!a.only_if_tx;$('d_idbusy').checked=!!a.skip_busy;
     $('d_idcall').value=a.call||'';$('d_idwpm').value=a.cw_wpm||18;$('d_idtone').value=a.cw_tone||700;$('d_idfolder').value=a.folder||'';}
    $('d_idfstat').textContent=a.file_ok?('Recording found: '+a.file+' ('+a.file_text+')'):((a.folder_ok?'Folder is there, but no recording yet: ':'No folder yet: ')+(a.file||'')+' - use Import my recording or Make a CW ID');
+   {const rc=s.radio_check,nl=String.fromCharCode(10);
+    if(!rcBusy){$('d_rcstat').textContent=rc?(rc.summary+' ('+rc.when+')'):(s.radio_wait_s>60?'No radio connection for '+Math.round(s.radio_wait_s/60)+' min: press Check my radio program.':'');
+     $('d_rcout').textContent=rc?rc.items.map(i=>(i.ok===true?'OK: ':i.ok===false?'PROBLEM: ':'NOTE: ')+i.text+(i.fix?nl+'    What to do: '+i.fix:'')).join(nl):'';}
+    const w=$('rcwarn'),show=!s.tci&&s.radio_wait_s>60;if(w){w.style.display=show?'block':'none';
+     if(show&&!rcBusy)$('rcmsg').textContent='No radio connection for '+Math.max(1,Math.round(s.radio_wait_s/60))+' min. '+(rc?rc.summary+' Details: Settings > Radio program check.':'');}}
    $('d_idstat').textContent=(a.enabled?'Next ID '+a.next+'. ':'Off. ')+(a.msg||'')+(a.support===false?' (Thetis does not know the playback command)':a.support===true?' (Thetis supports it)':'');}
   if(document.activeElement!==$('d_log'))$('d_log').checked=!!lg.log_enabled;
   if(document.activeElement!==$('d_logmax'))$('d_logmax').value=String(lg.log_max_mb||2);
@@ -8386,6 +8621,10 @@ $('d_idfile').addEventListener('change',async e=>{const f=e.target.files[0];e.ta
   const j=await r.json();say(j.message||j.error,j.ok);}catch(x){say('Upload failed: '+x,false);} await refresh();});
 $('d_idnow').addEventListener('click',()=>send('autoid_now'));
 $('d_idcheck').addEventListener('click',()=>send('autoid_check'));
+async function runRc(a,msg){rcBusy=true;$('d_rcstat').textContent=msg;$('rcmsg').textContent=msg;try{await send(a);}finally{rcBusy=false;}await refresh();}
+$('d_rcheck').addEventListener('click',()=>runRc('radio_check','Checking the radio program, this takes a few seconds...'));
+$('d_rfix').addEventListener('click',()=>runRc('radio_fix','Fixing what the bridge can and checking again, this takes up to 15 seconds...'));
+$('rcgo').addEventListener('click',()=>runRc('radio_check','Checking the radio program, this takes a few seconds...'));
 $('d_logmax').addEventListener('change',e=>send('log_limit',{mb:+e.target.value}));
 $('d_showall').addEventListener('click',()=>{L.hidden={};changed();});
 $('d_export').addEventListener('click',()=>{const t=$('d_json');t.value=JSON.stringify(L);t.focus();t.select();});
@@ -9223,6 +9462,78 @@ def selftest():
     shutil.rmtree(kdir_, ignore_errors=True)
     check("the --keep-awake option is off unless asked for",
           not build_parser().parse_args([]).keep_awake and build_parser().parse_args(["--keep-awake"]).keep_awake)
+
+    print("-- radio program name (window title) and the radio program check --")
+    check("window title 'SDR-VST3 v6.3.4 x64 ...' is read as SDR-VST3 6.3.4",
+          parse_radio_title("SDR-VST3 v6.3.4 x64 (08/19/26) (FW v2.2.2 Protocol_2) MW0LGE.n1mm.w4yny") == ("SDR-VST3", "6.3.4"))
+    check("window title 'Thetis v2.10.3.12 ...' is read as Thetis 2.10.3.12",
+          parse_radio_title("Thetis v2.10.3.12 x64 (05/01/25)") == ("Thetis", "2.10.3.12"))
+    check("'Thetis HL2 v2.10.3.9' is read as Thetis HL2", parse_radio_title("Thetis HL2 v2.10.3.9")[0] == "Thetis HL2")
+    check("a folder window called just 'Thetis' (no version) does not count", parse_radio_title("Thetis") is None)
+    check("other windows do not count", parse_radio_title("KPA1500 v2.50 Controls") is None and parse_radio_title("") is None)
+    check("one radio program open -> its name; none -> {}; two -> {'multi': ...}",
+          detect_radio_program(["x", "SDR-VST3 v6.3.4 x64"]) == {"name": "SDR-VST3", "version": "6.3.4"}
+          and detect_radio_program(["x"]) == {}
+          and detect_radio_program(["SDR-VST3 v6.3.4", "Thetis v2.10.3.12"]) == {"multi": ["SDR-VST3", "Thetis"]})
+    check("window titles cannot be read here unless this is Windows",
+          sys.platform == "win32" or list_window_titles() == [])
+    _lw = list_window_titles
+    _sv = (bridge.radio_kind, bridge.radio_pref, bridge.tci_ok, bridge.tci_cat_ok, bridge.cat_via, bridge.a.tci_port,
+           bridge.a.nereus_cat_port, bridge.tci_last_ok)
+    try:
+        globals()["list_window_titles"] = lambda: ["Setup", "SDR-VST3 v6.3.4 x64 (08/19/26)"]
+        bridge._rp_cache = (0.0, {})
+        bridge.radio_kind = "nereus"                       # what the CAT port alone used to make of SDR-VST3
+        check("the program's own name is shown instead of Thetis or NereusSDR (applet, panel, messages)",
+              bridge.radio_label() == "SDR-VST3" and bridge.state()["radio_name"] == "SDR-VST3"
+              and bridge.state()["radio_version"] == "6.3.4")
+        globals()["list_window_titles"] = lambda: []
+        bridge._rp_cache = (0.0, {})
+        check("with no window found the old names stay (NereusSDR / Thetis)",
+              bridge.radio_label() == "NereusSDR" and (setattr(bridge, "radio_kind", "thetis") or bridge.radio_label() == "Thetis"))
+        globals()["list_window_titles"] = lambda: ["SDR-VST3 v6.3.4 x64"]
+        bridge._rp_cache = (0.0, {})
+        _srv = socket.socket()
+        _srv.bind(("127.0.0.1", 0))
+        _closed = _srv.getsockname()[1]
+        _srv.close()
+        bridge.a.tci_port = _closed
+        bridge.tci_ok = False
+        ok_, msg_ = bridge.radio_check()
+        rc_ = bridge.radio_check_result
+        check("check: TCI server off -> a problem with the exact steps (TCI Server Running)",
+              not ok_ and any(i["ok"] is False and "TCI Server Running" in i["fix"] and "SDR-VST3" in i["fix"] for i in rc_["items"])
+              and "problem" in msg_)
+        bridge.tci_ok = True
+        bridge.tci_cat_ok = False
+        bridge.cat_via = "tci"
+        bridge.a.nereus_cat_port = _closed
+        bridge.radio_check()
+        check("check: knob commands go nowhere -> the steps for TCP/IP CAT Server Running",
+              any(i["ok"] is False and "TCP/IP CAT Server Running" in i["fix"] for i in bridge.radio_check_result["items"]))
+        bridge.tci_cat_ok = True
+        bridge.radio_check()
+        check("check: all working -> the knob and TCI lines say OK",
+              any(i["ok"] is True and "knob" in i["text"] for i in bridge.radio_check_result["items"])
+              and any(i["ok"] is True and "over TCI" in i["text"] for i in bridge.radio_check_result["items"]))
+        check("the last check is part of the panel state", bridge.state()["radio_check"]["items"] == bridge.radio_check_result["items"])
+        bridge.tci_ok = False
+        bridge.radio_pref = "nereus"
+        bridge.check_tci_cat = lambda: None            # keep the background CAT test out of the other checks
+        ok_, msg_ = bridge.radio_fix()
+        del bridge.check_tci_cat
+        check("fix: a NereusSDR choice while SDR-VST3 runs is put back to 'find it automatically'",
+              bridge.radio_pref == "auto" and "find it automatically" in msg_)
+        bridge.tci_last_ok = time.time() - 130
+        check("no radio for over a minute is reported (the panel offers the check)", bridge.state()["radio_wait_s"] >= 129)
+        bridge.tci_ok = True
+        check("with the radio connected the wait is 0", bridge.state()["radio_wait_s"] == 0)
+    finally:
+        globals()["list_window_titles"] = _lw
+        (bridge.radio_kind, bridge.radio_pref, bridge.tci_ok, bridge.tci_cat_ok, bridge.cat_via, bridge.a.tci_port,
+         bridge.a.nereus_cat_port, bridge.tci_last_ok) = _sv
+        bridge._rp_cache = (0.0, {})
+        bridge.radio_check_result = None
 
     print("-- Thetis Controls button order --")
     ok_, msg_ = bridge.do_action("thetis_buttons", {"order": ["tune", "gap", "opr", "bogus", "opr", "fanup"], "columns": 9})

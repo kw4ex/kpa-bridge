@@ -1,10 +1,10 @@
 # KPA Bridge (experimental)
 
-**Experimental. Windows, Mac and Linux.** The Windows files in this repository are batch files. Mac and Linux have their own installer, `KPA_Bridge_v3.0g_Mac_Linux.zip`, in the [latest release's Assets](https://github.com/kw4ex/kpa-bridge/releases/tag/v3.0g) (unzip it and double-click `Install_KPA_Bridge.command`). It was tested by KW4EX on a Mac; Linux is less tested. A Raspberry Pi version has not been tested yet.
+**Experimental. Windows, Mac and Linux.** The Windows files in this repository are batch files. Mac and Linux have their own installer, `KPA_Bridge_v3.0h_Mac_Linux.zip`, in the [latest release's Assets](https://github.com/kw4ex/kpa-bridge/releases/latest) (unzip it and double-click `Install_KPA_Bridge.command`). It was tested by KW4EX on a Mac; Linux is less tested. A Raspberry Pi version has not been tested yet.
 
 **KPA Bridge is essentially the [KPA1500 SDR Bridge](https://github.com/kw4ex/kpa1500-sdr-bridge) and the [KPA1500 SmartSDR Bridge](https://github.com/kw4ex/kpa1500-smartsdr-bridge) combined into one program.** One install connects an Elecraft **KPA1500** amplifier to **Thetis** (also Thetis HL2 and SDR-VST3), **NereusSDR**, and a **FlexRadio running SmartSDR**, where the amplifier shows up as a **Power Genius XL** and a **Tuner Genius XL**. Only one radio is on the air at a time; the amplifier follows the one in use. An optional Telepost LP-100A meter and a FlexControl knob are supported. The two older bridges stay available and are not changed.
 
-Design and on-air testing by KW4EX. Version 3.0g.
+Design and on-air testing by KW4EX. Version 3.0h.
 
 ## What it does
 - **Follows the radio.** The amplifier changes band by itself with the frequency of whichever radio last tuned or transmitted. When you start SmartSDR while Thetis is in use, the amp stays where it is.
@@ -12,6 +12,7 @@ Design and on-air testing by KW4EX. Version 3.0g.
 - **FlexRadio side:** the KPA1500 appears in SmartSDR as a PGXL (power, SWR, drive, current and temperature meters, Operate/Standby) and a TGXL (Operate, Bypass, Tune, return-loss and forward-power meters, and the tuner's L and C bars). Works on the PC, on a phone, and over SmartLink. No serial cable needed.
 - **Over-drive protection** for both kinds of radio: set one limit in watts for the drive into the amplifier and the full power of each radio (a Flex 100 W, a Hermes Lite 2 5 W). It warns, or holds the radio's RF power (and, on a Flex, its TUNE power) at the limit, and puts the amp in STANDBY if the drive stays over. Only while the amp is in OPERATE.
 - **Software key** (amplifier firmware 3.07 or newer): the bridge keys the amplifier by network command while either radio transmits, including a Flex TUNE from SmartSDR on a phone.
+- **Radio program check.** If the bridge says the radio program is "waiting", or the amp does not follow, the soft key or the knob does nothing: **Settings > Radio program check** tests the TCI link, the knob's CAT link and the amplifier, and says in plain words what to switch on, with the exact menu path for the program it found. On Windows the panel and Applet show the program's own name (SDR-VST3, Thetis, Thetis HL2 or NereusSDR).
 - Starting a new bridge closes one that is already running; `Stop_Bridge.bat` closes it cleanly.
 - The installer makes a **KPA Bridge** shortcut (Desktop, Start menu, and optionally Windows start-up) with its own icon. One shortcut starts and stops: if the bridge is running it asks "Stop it now? Y or N", if not it starts without questions.
 
