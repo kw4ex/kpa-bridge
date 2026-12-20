@@ -835,7 +835,7 @@ class Builder:
         s.set_num("led_process_when_hidden", True)
         return self._out(s, "LED")
 
-    def buttons(self, spec, columns, out4, style="default"):
+    def buttons(self, spec, columns, out4, style="default", text="auto"):
         """spec: list of dicts on, off, msg_on, msg_off, led(4char or None)"""
         s = self._tpl("OTHER_BUTTONS")
         s.set_num("buttonbox_columns", columns)
@@ -843,10 +843,11 @@ class Builder:
             s.set_num("buttonbox_other_buttons_bitfield_%d" % n, 0)
         s.set_num("buttonbox_other_buttons_bitfield_11", (1 << len(spec)) - 1)   # macro buttons M1..Mn
         s.set_num("buttonbox_use_icons", False)
-        s.set_num("buttonbox_fix_text_size", True)
-        s.set_num("buttonbox_font_scale", 0.42)
+        size = TEXT_SIZES.get(clean_text(text))               # None = auto: Thetis fits the text to the button
+        s.set_num("buttonbox_fix_text_size", size is not None)
+        s.set_num("buttonbox_font_scale", AUTO_FONT_SCALE if size is None else 0.42)   # auto: text fills the button
         s.set_str("_font_family_1", "Verdana")
-        s.set_num("_font_size_1", 12.0)
+        s.set_num("_font_size_1", size if size else 12.0)
         st = BUTTON_STYLES.get(style)
         if st:
             for key in ("fill", "off", "border", "hover", "on", "font"):
@@ -1628,7 +1629,8 @@ def read_custom_containers(path):
         except (TypeError, ValueError):
             cols = 3
         out.append({"name": name, "columns": cols, "items": items,
-                    "style": c.get("style") if c.get("style") in ("default", "legacy") else "legacy"})
+                    "style": c.get("style") if c.get("style") in ("default", "legacy") else "legacy",
+                    "text": clean_text(c.get("text"))})
     progs = d.get("user_programs") if isinstance(d.get("user_programs"), list) else []
     nums = d.get("user_numbers") if isinstance(d.get("user_numbers"), list) else []
     return out, [x for x in progs if isinstance(x, dict)], [x if isinstance(x, dict) else {} for x in nums]
@@ -1667,6 +1669,19 @@ def clean_style(x):
     return x if x in BUTTON_STYLES else "legacy"      # Legacy is the default look since 2.47
 
 
+# Button text size. "auto": Thetis fits the text to the button, so it follows the window size and the number of
+# columns. The others fix the size in points (the text then does not shrink when the window gets smaller).
+TEXT_SIZES = {"auto": None, "small": 9.0, "normal": 12.0, "large": 15.0}
+
+
+# Auto text: how much of the button height the text may use (0.42 was far too small in Thetis).
+AUTO_FONT_SCALE = 0.85
+
+
+def clean_text(x):
+    return x if x in TEXT_SIZES else "auto"
+
+
 def read_button_layout(path):
     """(order, columns) from the bridge settings file, or None for the standard layout"""
     try:
@@ -1686,7 +1701,8 @@ def read_button_layout(path):
         order.insert(0, "title")     # saved before the title was a list item: keep it
     if not [x for x in order if x not in ("gap", "title")]:
         return None
-    return order, max(2, min(6, cols)), clean_title(tb.get("title"), TITLE_CTRL), clean_style(tb.get("style"))
+    return (order, max(2, min(6, cols)), clean_title(tb.get("title"), TITLE_CTRL), clean_style(tb.get("style")),
+            clean_text(tb.get("text")))
 
 
 def lp100_from_settings(path):
@@ -1786,15 +1802,15 @@ def build_containers(b, out4, lp100, layout=None, meters=None, knobwin=None, met
             "tune": B("STOP TUNE", "TUNE", "KPA_RADIO_TUNE_STOP", "KPA_RADIO_TUNE", L("RTN", "%%%s.amp_tune_active%% == 1" % T)),
             "atutune": B("STOP ATU", "ATU TUNE", "KPA_ATU_CANCEL", "KPA_ATU_TUNE", L("TUN", "%%%s.amp_atu_tuning%% == 1" % T)),
             "sot": B("SoT ON", "SoT OFF", "KPA_SOT_OFF", "KPA_SOT_ON", L("SOT", "%%%s.amp_sot%% == 1" % T)),
-            "key": B("KEY: SOFT", "KEY: HW", "KPA_KEY_HW", "KPA_KEY_SOFT", L("KEY", "%%%s.key_soft%% == 1" % T)),
-            "dummy": B("DUMMY OK", "DUMMY OK", "KPA_DUMMY_OK", "KPA_DUMMY_OK", L("DMY", "%%%s.dummy_ok%% == 1" % T)),
-            "fault": B("FAULT - CLR", "NO FAULT", "KPA_CLEAR_FAULT", "KPA_CLEAR_FAULT", L("FLT", "%%%s.amp_fault%% != 0" % T)),
+            "key": B("KEY SOFT", "KEY HW", "KPA_KEY_HW", "KPA_KEY_SOFT", L("KEY", "%%%s.key_soft%% == 1" % T)),
+            "dummy": B("DUMMY", "DUMMY", "KPA_DUMMY_OK", "KPA_DUMMY_OK", L("DMY", "%%%s.dummy_ok%% == 1" % T)),
+            "fault": B("CLR FAULT", "NO FAULT", "KPA_CLEAR_FAULT", "KPA_CLEAR_FAULT", L("FLT", "%%%s.amp_fault%% != 0" % T)),
             "lpalarm": B("LP ALARM", "LP ALARM", "KPA_LP_ALARM", "KPA_LP_ALARM"),
             "lpmode": B("LP MODE", "LP MODE", "KPA_LP_MODE", "KPA_LP_MODE"),
             "fandn": B("FAN -", "FAN -", "KPA_FAN_DOWN", "KPA_FAN_DOWN"),
             "fanup": B("FAN +", "FAN +", "KPA_FAN_UP", "KPA_FAN_UP"),
             "idnow": B("ID NOW", "ID NOW", "KPA_ID_NOW", "KPA_ID_NOW"),
-            "idauto": B("AUTO ID ON", "AUTO ID OFF", "KPA_ID_OFF", "KPA_ID_ON", L("AID", "%%%s.id_enabled%% == 1" % T)),
+            "idauto": B("AUTO ID", "AUTO ID", "KPA_ID_OFF", "KPA_ID_ON", L("AID", "%%%s.id_enabled%% == 1" % T)),
         }
         for nm, lab in (("open_help", "HELP"), ("open_panel", "SETTINGS"), ("open_applet", "APPLET")):
             CAT[nm] = B(lab, lab, "KPA_OPEN_" + nm.split("_")[1].upper(), "KPA_OPEN_" + nm.split("_")[1].upper())
@@ -1827,6 +1843,7 @@ def build_containers(b, out4, lp100, layout=None, meters=None, knobwin=None, met
     rows = max(1, (len(spec) + cols - 1) // cols)
     cw = ig()
     btn_style = layout[3] if (layout and len(layout) > 3) else "legacy"
+    btn_text = layout[4] if (layout and len(layout) > 4) else "auto"
     show_ctitle = (not layout) or ("title" in order)
     alive_c = ig()
     ctrl = []
@@ -1840,7 +1857,7 @@ def build_containers(b, out4, lp100, layout=None, meters=None, knobwin=None, met
     ctrl.append(("TEXT_OVERLAY", txt("%%%s.amp_power%% %%%s.amp_mode_s%%  AMP %%%s.amp_freq_line%%  %%%s.rx_text%%"
                                      % (T, T, T, T), GREEN, 12.0, True), ig()))
     rest()
-    ctrl.append(("OTHER_BUTTONS", b.buttons(spec, cols, out4, btn_style), ig(), 0.12 * rows * 4.0 / max(cols, 4)))
+    ctrl.append(("OTHER_BUTTONS", b.buttons(spec, cols, out4, btn_style, btn_text), ig(), 0.12 * rows * 4.0 / max(cols, 4)))
     for key, (g, cond) in leds.items():
         ctrl.append(("LED", b.led(cond, led_fourchar(g)), g))
     ctrl.append(("LED", b.led(ALIVE, led_fourchar(alive_c)), alive_c))
@@ -1910,7 +1927,7 @@ def build_containers(b, out4, lp100, layout=None, meters=None, knobwin=None, met
                         rest()
             if spec:
                 crow = max(1, (len(spec) + cols - 1) // cols)
-                citems.append(("OTHER_BUTTONS", b.buttons(spec, cols, out4, cd.get("style", "legacy")), ig(),
+                citems.append(("OTHER_BUTTONS", b.buttons(spec, cols, out4, cd.get("style", "legacy"), cd.get("text", "auto")), ig(),
                                0.12 * crow * 4.0 / max(cols, 4)))
             for key, (g, cond) in lds.items():
                 citems.append(("LED", b.led(cond, led_fourchar(g)), g))

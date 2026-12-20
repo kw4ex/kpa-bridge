@@ -217,8 +217,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "3.0h"
-BUILD_DATE = "2026-11-24"
+VERSION = "3.0i"
+BUILD_DATE = "2026-12-19"
 
 # Flex part (v3.0): shows the KPA1500 to FlexRadio SmartSDR as a PGXL amplifier and TGXL tuner.
 # Lives in its own file; nothing happens unless --flex-emulate is given.
@@ -356,6 +356,9 @@ def clean_user_numbers(x):
     return out
 
 
+TEXT_CHOICES = ("auto", "small", "normal", "large")     # button text size in the Thetis windows (auto = fits the button)
+
+
 def clean_custom(x):
     """list of your own Thetis containers: {"name","columns","style","items"}"""
     ids = custom_item_ids()
@@ -374,7 +377,8 @@ def clean_custom(x):
         except (TypeError, ValueError):
             cols = 3
         out.append({"name": name, "columns": cols, "items": items,
-                    "style": d.get("style") if d.get("style") in ("default", "legacy") else "legacy"})
+                    "style": d.get("style") if d.get("style") in ("default", "legacy") else "legacy",
+                    "text": d.get("text") if d.get("text") in TEXT_CHOICES else "auto"})
     return out
 
 
@@ -608,7 +612,8 @@ def clean_thetis_buttons(tb):
             cols = 4
     return {"order": order, "columns": cols, "tv": 1,
             "title": clean_title(tb.get("title") if isinstance(tb, dict) else None, TITLE_CTRL),
-            "style": tb.get("style") if isinstance(tb, dict) and tb.get("style") in ("default", "legacy") else "legacy"}
+            "style": tb.get("style") if isinstance(tb, dict) and tb.get("style") in ("default", "legacy") else "legacy",
+            "text": tb.get("text") if isinstance(tb, dict) and tb.get("text") in TEXT_CHOICES else "auto"}
 
 
 def fit_status(s):
@@ -4279,13 +4284,14 @@ class Bridge:
             params = params if isinstance(params, dict) else {}
             if name == "thetis_buttons_default":
                 tb = {"order": list(TB_DEFAULT), "columns": 4, "tv": 1, "title": self.thetis_buttons["title"],
-                      "style": self.thetis_buttons.get("style", "legacy")}
+                      "style": self.thetis_buttons.get("style", "legacy"), "text": self.thetis_buttons.get("text", "auto")}
             else:
                 params = dict(params)
                 params.setdefault("order", self.thetis_buttons["order"])
                 params.setdefault("columns", self.thetis_buttons["columns"])
                 params.setdefault("title", self.thetis_buttons["title"])
                 params.setdefault("style", self.thetis_buttons.get("style", "legacy"))
+                params.setdefault("text", self.thetis_buttons.get("text", "auto"))
                 params["tv"] = 1
                 if not isinstance(params.get("order"), list) or not [
                         x for x in params["order"] if x in TB_IDS and x not in ("gap", "title")]:
@@ -6698,8 +6704,8 @@ def help_sections():
             ["ATU TUNE / STOP ATU", "the amp's ATU is tuning",
              "starts the amp's ATU tune (then press TUNE at low power), or stops it"],
             ["SoT ON / SoT OFF", "Standby-on-Tune is on", "turns Standby-on-Tune off / on"],
-            ["DUMMY OK", "you confirmed a dummy load on this band", "silences the 'no antenna?' warning on this band / undoes it"],
-            ["NO FAULT / FAULT - CLR", "the amp reports a fault", "clears the fault"],
+            ["DUMMY (was DUMMY OK)", "you confirmed a dummy load on this band", "silences the 'no antenna?' warning on this band / undoes it"],
+            ["NO FAULT / CLR FAULT", "the amp reports a fault", "clears the fault"],
             ["LP ALARM, LP MODE", "-", "step through the LP-100A alarm and display settings"],
             ["FAN - / FAN +", "-", "lower / raise the amp's minimum fan speed (shown on the status line)"],
         ]),
@@ -6707,7 +6713,7 @@ def help_sections():
            "**Telemetry window** choose which lines and bars it shows and in which order (status line, "
            "AMP frequency line, forward / SWR / drive bars, the text lines, the LP-100A bars and line, a "
            "**Title line** and blank lines). For the **Controls window** (it has a **Title line** item too) pick the **Button style** (Legacy = near-black rounded buttons with a thin grey border, the default; Standard = black buttons that turn blue when on) and move buttons with the arrows, take "
-           "out the ones you never use (x), put them back (+), add a blank space, and choose 3 to 6 columns. "
+           "out the ones you never use (x), put them back (+), add a blank space, choose 3 to 6 columns, and choose the **Text size**: **Auto** lets Thetis fit the text to the buttons, so it follows the window size and the number of columns; Small, Normal and Large fix the size. Long names are shortened in the Thetis buttons (KEY SOFT / KEY HW, CLR FAULT, DUMMY, AUTO ID) so they fit in narrow buttons. Each of your own containers has a Text choice too. "
            "Each window has a **Title** you can type, for example `KW4EX {ver} Amp` - `{ver}` shows the "
            "bridge version (if the Telemetry title shows it, the AMP line leaves it out). "
            "The panel's Thetis look shows the result at once. "
@@ -7713,6 +7719,7 @@ background:color-mix(in srgb,var(--bg) 70%,var(--card))}
  <div class="drow" id="d_tbhid"></div>
  <div class="drow">
   <label>Columns <select id="d_tbcols"><option>3</option><option>4</option><option>5</option><option>6</option></select></label>
+  <label title="Auto: Thetis fits the text to the buttons, so it follows the window size and the number of columns. Small, Normal and Large fix the text size. Press Rebuild Thetis windows to put it into Thetis.">Text size <select id="d_tbtext"><option value="auto">Auto (fits the buttons)</option><option value="small">Small</option><option value="normal">Normal</option><option value="large">Large</option></select></label>
   <label title="Standard: black buttons that turn blue when on (the look the windows always had). Legacy: near-black rounded buttons with a thin grey border, as in the Container Manager. Press Rebuild Thetis windows to put it into Thetis.">Button style <select id="d_tbstyle"><option value="default">Standard</option><option value="legacy">Legacy</option></select></label>
   <button id="d_tbgap">Add blank space</button><button id="d_tbdef">Standard order</button>
  </div>
@@ -8086,9 +8093,9 @@ const TBTN={   // id: [lit label, dark label, lit?, action when lit, action when
  tune:['STOP TUNE','TUNE',m=>m.amp_tune_active==1,'radio_tune_stop','radio_tune','','Radio TUNE the safe way: amp to STANDBY first, then the radio keys','TUNE (radio)'],
  atutune:['STOP ATU','ATU TUNE',m=>m.amp_atu_tuning==1,'atu_cancel','atu_tune','','Amp ATU tune / stop','ATU TUNE'],
  sot:['SoT ON','SoT OFF',m=>m.amp_sot==1,'toggle_sot','toggle_sot','','Standby-on-Tune','SoT'],
- dummy:['DUMMY OK','DUMMY OK',m=>m.dummy_ok==1,'dummy_ok','dummy_ok','','DUMMY OK: a dummy load is connected on purpose (silences the no-antenna warning on this band)','DUMMY OK'],
- key:['KEY: SOFT','KEY: HW',m=>m.key_soft==1,'toggle_key','toggle_key','','Amp keying: software (network command) or the hardware KEY IN line. Needs amp firmware 3.07 or newer','KEY soft / hw'],
- fault:['FAULT - CLR','NO FAULT',m=>m.amp_fault!=0,'clear_fault','clear_fault','','Fault: press to clear','FAULT clear'],
+ dummy:['DUMMY','DUMMY',m=>m.dummy_ok==1,'dummy_ok','dummy_ok','','DUMMY OK: a dummy load is connected on purpose (silences the no-antenna warning on this band)','DUMMY OK'],
+ key:['KEY SOFT','KEY HW',m=>m.key_soft==1,'toggle_key','toggle_key','','Amp keying: software (network command) or the hardware KEY IN line. Needs amp firmware 3.07 or newer','KEY soft / hw'],
+ fault:['CLR FAULT','NO FAULT',m=>m.amp_fault!=0,'clear_fault','clear_fault','','Fault: press to clear','FAULT clear'],
  lpalarm:['LP ALARM','LP ALARM',null,'lp_alarm','lp_alarm','lp','LP-100A alarm','LP ALARM'],
  lpmode:['LP MODE','LP MODE',null,'lp_mode','lp_mode','lp','LP-100A mode','LP MODE'],
  fandn:['FAN -','FAN -',null,'fan_down','fan_down','','Lower the minimum fan speed','FAN -'],
@@ -8098,7 +8105,7 @@ const TBTN={   // id: [lit label, dark label, lit?, action when lit, action when
  open_applet:['APPLET','APPLET',null,'applet_window','applet_window','','Opens the Applet window','APPLET (opens the Applet)'],
  open_take:['TAKE CTRL','TAKE CTRL',null,'take_here','take_here','','In Thetis this button makes that computer the one in control (press twice). Here it opens Settings > Radio computers','TAKE CONTROL (this computer)'],
  idnow:['ID NOW','ID NOW',null,'autoid_now','autoid_now','','Plays your recorded station ID through the radio right now (Thetis / SDR-VST3 recorder slot)','ID NOW (send the ID)'],
- idauto:['AUTO ID ON','AUTO ID OFF',m=>m.id_enabled==1,'autoid_off','autoid_on','','Switches the timed Auto ID on / off (lit = on)','AUTO ID on / off'],
+ idauto:['AUTO ID','AUTO ID',m=>m.id_enabled==1,'autoid_off','autoid_on','','Switches the timed Auto ID on / off (lit = on)','AUTO ID on / off'],
  gap:['','',null,null,null,'','','(blank space)']};
 const TB_STD=['title','opr','atu','ant','amp','tune','atutune','sot','dummy','key','fault','lpalarm','lpmode','fandn','fanup','open_help','open_panel'];
 const TH={};
@@ -8551,10 +8558,12 @@ function syncTb(s){
  const tb=s.thetis_buttons||{columns:4};
  if(document.activeElement!==$('d_tbcols'))$('d_tbcols').value=String(tb.columns);
  if(document.activeElement!==$('d_tbstyle'))$('d_tbstyle').value=tb.style||'legacy';
+ if(document.activeElement!==$('d_tbtext'))$('d_tbtext').value=tb.text||'auto';
  $('d_tbbuild').disabled=!s.is_windows||!!s.thetis_remote;$('d_tbbuild').title=s.thetis_remote?'Thetis is on another computer: run the setup there (see the Help)':(s.is_windows?'Opens the setup on the bridge computer':'Only when the bridge runs on Windows');
 }
 $('d_tbcols').addEventListener('change',e=>{const o=edCur(EDIT.tb);o.columns=+e.target.value;edSave(EDIT.tb,o);});
 $('d_tbstyle').addEventListener('change',e=>{const o=edCur(EDIT.tb);o.style=e.target.value;edSave(EDIT.tb,o);});
+$('d_tbtext').addEventListener('change',e=>{const o=edCur(EDIT.tb);o.text=e.target.value;edSave(EDIT.tb,o);});
 $('d_tbgap').addEventListener('click',()=>{const o=edCur(EDIT.tb);o.order.push('gap');edSave(EDIT.tb,o);});
 $('d_tbdef').addEventListener('click',()=>{if(confirm('Put the Controls buttons back in the standard order?'))send('thetis_buttons_default');});
 $('d_tmgap').addEventListener('click',()=>{const o=edCur(EDIT.tm);o.order.push('gap');edSave(EDIT.tm,o);});
@@ -8832,8 +8841,10 @@ function drawCust(){
   cols.addEventListener('change',()=>{c.columns=+cols.value;});
   const st=mk('select');[['legacy','Legacy look'],['default','Standard look']].forEach(([v,t])=>{const o=mk('option',null,t);o.value=v;if(v===c.style)o.selected=true;st.append(o);});
   st.addEventListener('change',()=>{c.style=st.value;});
+  const tx=mk('select');[['auto','Text: auto'],['small','Text: small'],['normal','Text: normal'],['large','Text: large']].forEach(([v,t])=>{const o=mk('option',null,t);o.value=v;if(v===(c.text||'auto'))o.selected=true;tx.append(o);});
+  tx.addEventListener('change',()=>{c.text=tx.value;});
   const del=mk('button','danger','Delete this container');del.type='button';del.addEventListener('click',()=>{if(confirm('Delete the container "'+c.name+'"? (It is taken out of Thetis at the next rebuild.)')){CUST.splice(ci,1);drawCust();}});
-  const l1=mk('label');l1.append('Name ',nm);top.append(l1,cols,st,del);card.append(top);
+  const l1=mk('label');l1.append('Name ',nm);top.append(l1,cols,st,tx,del);card.append(top);
   const list=mk('div','tblist');
   c.items.forEach((id,k)=>{
    const it=mk('div','tbi');
@@ -8868,7 +8879,7 @@ const mkbtn=(t,c,f)=>{const b=mk('button',c,t);b.type='button';b.addEventListene
 if($('rh_row')){$('rh_row').prepend(mkbtn('Add a computer','',()=>{if(HOSTS.length<8){HOSTS.push({name:HOSTS.length?'Computer '+(HOSTS.length+1):'This computer',address:HOSTS.length?'':'127.0.0.1',kind:'auto'});drawHosts();}}),mkbtn('Save list','act',saveHosts));}
 if($('u_prog_row'))$('u_prog_row').prepend(mkbtn('Save programs','act',saveProg));
 if($('u_num_row'))$('u_num_row').prepend(mkbtn('Save numbers','act',saveNum));
-if($('u_cust_row')){$('u_cust_row').prepend(mkbtn('Add a container','',()=>{if(CUST.length<8){CUST.push({name:'My container '+(CUST.length+1),columns:3,style:'legacy',items:[]});drawCust();}}),mkbtn('Save containers','act',saveCust));}
+if($('u_cust_row')){$('u_cust_row').prepend(mkbtn('Add a container','',()=>{if(CUST.length<8){CUST.push({name:'My container '+(CUST.length+1),columns:3,style:'legacy',text:'auto',items:[]});drawCust();}}),mkbtn('Save containers','act',saveCust));}
 ['u_tm_row','u_kw_row','u_cust_row'].forEach(id=>{const r=$(id);if(r)r.append(rebuildBtn());});
 /* Telemetry: add one of Thetis's own bars from a dropdown */
 const THR=[['SIGNAL_STRENGTH','S-meter (signal strength)'],['MIC','Mic level'],['ALC','ALC'],['COMP','Compressor'],['LEVELER','Leveler'],['LEVELER_GAIN','Leveler gain'],['CFC','CFC'],['EQ','Equaliser'],['PWR','Forward power (Thetis)'],['SWR','SWR (Thetis)'],['REVERSE_PWR','Reverse power (Thetis)']];
@@ -9535,10 +9546,50 @@ def selftest():
         bridge._rp_cache = (0.0, {})
         bridge.radio_check_result = None
 
+    print("-- button text size and shorter button names in the Thetis windows --")
+    check("text size: unknown or missing -> auto; small / normal / large / auto are kept",
+          clean_thetis_buttons({"order": ["tune"]})["text"] == "auto"
+          and clean_thetis_buttons({"order": ["tune"], "text": "huge"})["text"] == "auto"
+          and [clean_thetis_buttons({"order": ["tune"], "text": t})["text"] for t in ("auto", "small", "normal", "large")]
+          == ["auto", "small", "normal", "large"])
+    ok_, msg_ = bridge.do_action("thetis_buttons", {"order": ["tune", "opr"], "columns": 5, "text": "large"})
+    check("the Controls window text size is saved and is part of the state",
+          ok_ and bridge.thetis_buttons["text"] == "large" and bridge.settings["thetis_buttons"]["text"] == "large"
+          and get_state()["thetis_buttons"]["text"] == "large")
+    ok_, msg_ = bridge.do_action("thetis_buttons", {"columns": 4})
+    check("changing only the columns keeps the text size", ok_ and bridge.thetis_buttons["text"] == "large")
+    bridge.do_action("thetis_buttons_default", {})
+    check("standard order keeps the chosen text size", bridge.thetis_buttons["text"] == "large")
+    bridge.do_action("thetis_buttons", {"order": list(TB_DEFAULT), "columns": 4, "text": "auto"})
+    cc_ = clean_custom([{"name": "A", "columns": 3, "items": ["tune"], "text": "small"},
+                        {"name": "B", "columns": 3, "items": ["tune"], "text": "bogus"}, {"name": "C", "items": ["tune"]}])
+    check("custom containers: text size small / unknown -> auto / missing -> auto",
+          [c["text"] for c in cc_] == ["small", "auto", "auto"])
+    import kpa_thetis_setup as _kts
+    import tempfile as _tf
+    check("setup: text sizes auto (fit to the button), small, normal, large; unknown -> auto",
+          _kts.TEXT_SIZES["auto"] is None and _kts.TEXT_SIZES["small"] < _kts.TEXT_SIZES["normal"] < _kts.TEXT_SIZES["large"]
+          and _kts.clean_text("zzz") == "auto" and _kts.clean_text(None) == "auto")
+    with _tf.TemporaryDirectory() as _d:
+        _pth = os.path.join(_d, "s.json")
+        for _t, _want in (("small", "small"), ("bogus", "auto"), (None, "auto")):
+            tbx = {"order": ["title", "tune", "opr"], "columns": 5, "tv": 1}
+            if _t:
+                tbx["text"] = _t
+            with open(_pth, "w", encoding="utf-8") as _f:
+                json.dump({"thetis_buttons": tbx}, _f)
+            _lay = _kts.read_button_layout(_pth)
+            check("setup reads the saved text size (%s -> %s) after style, 5th value of the layout" % (_t, _want),
+                  _lay is not None and len(_lay) == 5 and _lay[4] == _want and _lay[1] == 5)
+    _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kpa_thetis_setup.py"), encoding="utf-8").read()
+    check("Thetis buttons use the shorter names (KEY SOFT / KEY HW, DUMMY, CLR FAULT, AUTO ID)",
+          '"KEY SOFT", "KEY HW"' in _src and 'B("DUMMY", "DUMMY"' in _src and '"CLR FAULT", "NO FAULT"' in _src
+          and 'B("AUTO ID", "AUTO ID"' in _src and "KEY: SOFT" not in _src)
+
     print("-- Thetis Controls button order --")
     ok_, msg_ = bridge.do_action("thetis_buttons", {"order": ["tune", "gap", "opr", "bogus", "opr", "fanup"], "columns": 9})
     check("button order saved: unknown and repeated buttons dropped, columns limited to 2-6",
-          ok_ and bridge.thetis_buttons == {"order": ["tune", "gap", "opr", "fanup"], "columns": 6, "tv": 1, "title": TITLE_CTRL, "style": "legacy"}
+          ok_ and bridge.thetis_buttons == {"order": ["tune", "gap", "opr", "fanup"], "columns": 6, "tv": 1, "title": TITLE_CTRL, "style": "legacy", "text": "auto"}
           and bridge.settings["thetis_buttons"]["order"][0] == "tune" and get_state()["thetis_buttons"]["columns"] == 6)
     ok_, msg_ = bridge.do_action("thetis_meters", {"order": ["status", "th_MIC", "fwd", "th_NOPE", "th_MIC", "th_ALC"]})
     check("Thetis bars can be added to the Telemetry window (unknown ones refused, no repeats)",
@@ -9623,7 +9674,7 @@ def selftest():
           and clean_thetis_meters(None) == {"order": TM_DEFAULT, "title": TITLE_TELE})
     bridge.do_action("thetis_buttons", {"title": TITLE_CTRL})
     bridge.do_action("thetis_buttons_default")
-    check("standard order restored", bridge.thetis_buttons == {"order": TB_DEFAULT, "columns": 4, "tv": 1, "title": TITLE_CTRL, "style": "legacy"}
+    check("standard order restored", bridge.thetis_buttons == {"order": TB_DEFAULT, "columns": 4, "tv": 1, "title": TITLE_CTRL, "style": "legacy", "text": "auto"}
           and clean_thetis_buttons(None)["order"] == TB_DEFAULT)
     ok_, msg_ = bridge.do_action("thetis_buttons", {"order": ["opr", "open_help", "open_panel", "open_applet", "open_help"]})
     check("the Help / Settings / Applet buttons can be put in the Controls window",
