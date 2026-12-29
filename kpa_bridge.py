@@ -29,6 +29,13 @@ Safety rules built in
     --web-bind 0.0.0.0 (then use --web-token to require a password).
 
 Revision history
+  3.0j (2026-12-29)  OTHER BRIDGES ON THE NETWORK: every bridge announces itself (UDP, port 41501); if another bridge is on
+                     the same amplifier the panel warns and offers Take control, Watch only or Hide. THETIS CONTROLS
+                     WINDOW: a Button look designer (fonts, bold, colours, Auto text size, drag to reorder, button names,
+                     live preview of the whole window), up to four top lines of your own with $NAME variables
+                     ($OPR $FREQ $RXLVL ...), a Container file maker, and new standard buttons FlexKnb (knob page) and
+                     APPLET (toggle). A FlexControl knob page (/knob) shows and changes what every press does.
+                     The Windows installer asks about the LP-100A with Yes as the default.
   2.50 (in test)     SEVERAL RADIO COMPUTERS, ONE IN CONTROL. Settings > Radio computers: a list of the computers that
                      run a radio program (Thetis, Thetis HL2, SDR-VST3, NereusSDR); 127.0.0.1 is 'this computer', so the
                      bridge can run on the radio computer or on a Raspberry Pi. Only one computer is in control at a
@@ -201,6 +208,7 @@ import html
 import io
 import ipaddress
 import json
+import random
 import math
 import os
 import re
@@ -217,8 +225,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "3.0i"
-BUILD_DATE = "2026-12-19"
+VERSION = "3.0j"
+BUILD_DATE = "2026-12-29"
 
 # Flex part (v3.0): shows the KPA1500 to FlexRadio SmartSDR as a PGXL amplifier and TGXL tuner.
 # Lives in its own file; nothing happens unless --flex-emulate is given.
@@ -247,6 +255,8 @@ NOANT_DEFAULTS = {"160": -105, "80": -105, "60": -105, "40": -105, "30": -112, "
 NOANT_HYST = 3.0          # dB above the limit needed to clear the warning
 NOANT_SETTLE = 1.5        # s ignored after a band change or after transmit
 KEY_MODES = ("hardware", "software")
+KEY_AFTER_RF_TUNE = False     # 3.0id TEST: during a radio TUNE send ^TX only once the radio shows RF power (the amp refused an early key)
+KEY_RESEND = True            # 3.0ib TEST: do not send ^TX again when ^TQ says not keyed (the amp dropped to STANDBY just after the resend)
 KEY_TX_TIMEOUT = 30           # ^TX30: the amp un-keys itself after this many seconds if the bridge goes silent
 KEY_REFRESH = 10.0            # seconds between ^TX renewals while transmitting
 DG_ACTIONS = ("ignore", "warn", "limit")   # over-drive protection: do nothing / warn / hold the drive at the limit
@@ -258,10 +268,47 @@ NOANT_WINDOW = 2.5        # s of receive level averaged (median)
 NOANT_LEARN_MARGIN = 6    # learn: limit = level measured with no antenna + this many dB
 
 
+# Items that can be put in your own top lines of the Controls window: $NAME in the line text (e.g. $OPR $FREQ $RXLVL) becomes the live value
+# (name, bridge variable, one decimal?, sample shown in the preview, what it is). Same list in kpa_thetis_setup.py.
+TOP_TOKENS = [
+    ("TITLE", "head_ctrl", False, "KPA Bridge", "Window title (a warning shows instead when there is one)"),
+    ("VER", "bridge_version", False, "v3.0", "Bridge version"),
+    ("STATE", "amp_power", False, "ON", "Amp power: ON, OFF or NO LINK"),
+    ("OPR", "amp_mode_s", False, "OPR", "OPR or STBY"),
+    ("MODE", "amp_mode", False, "OPERATE", "OPERATE or STANDBY"),
+    ("FREQ", "amp_freq_line", False, "7.178 MHz", "Amp frequency"),
+    ("RXLVL", "rx_text", False, "RX -80 dBm", "Receive level as text"),
+    ("RXDBM", "rx_dbm", False, "-80", "Receive level, number"),
+    ("ATU", "amp_atu", False, "INLINE", "ATU: INLINE or BYPASS"),
+    ("ANT", "amp_ant", False, "1", "Antenna number"),
+    ("FWD", "amp_fwd", False, "0", "Forward power, W"),
+    ("REFL", "amp_refl", False, "0", "Reflected power, W"),
+    ("SWR", "amp_swr", True, "1.1", "SWR at the amp"),
+    ("DRIVE", "amp_drive", False, "0", "Drive power, W"),
+    ("DRIVESRC", "amp_drive_src", False, "radio", "Where the drive figure came from"),
+    ("GAIN", "amp_gain_db", True, "13.2", "Amp gain, dB"),
+    ("TEMP", "amp_temp", False, "38", "PA temperature, C"),
+    ("VOLTS", "amp_volts", True, "50.1", "PA volts"),
+    ("AMPS", "amp_amps", True, "0.4", "PA amps"),
+    ("FAN", "amp_fan", False, "2", "Fan speed"),
+    ("FAULT", "amp_fault_text", False, "no fault", "Fault in words"),
+    ("SOT", "amp_sot_text", False, "ON", "Standby-on-Tune: ON or OFF"),
+    ("KEY", "key_text", False, "SOFT", "Keying: SOFT or HW"),
+    ("IDNEXT", "id_text", False, "ID next 14:10", "Auto ID: next time"),
+    ("WARN", "warn_text", False, "", "Warning text (empty when all is well)"),
+    ("KNOB", "knob_now", False, "VFO A tuning", "What the FlexControl knob does now"),
+    ("KNOBON", "knob_on", False, "on COM12", "FlexControl connection"),
+    ("LPWR", "lp_pwr", False, "0", "LP-100A power, W"),
+    ("LPSWR", "lp_swr", True, "1.0", "LP-100A SWR"),
+]
+TOP_LINES_MAX = 4
+TOP_LINE_COLOURS = ("#ffff80", "#00ff00", "#ffffff", "#ffffff")
+
+
 # Thetis Controls window buttons (ids shared with kpa_thetis_setup.py)
 TB_DEFAULT = ["title", "opr", "atu", "ant", "amp", "tune", "atutune", "sot", "dummy", "key",
-              "fault", "lpalarm", "lpmode", "fandn", "fanup", "open_help", "open_panel"]
-TB_OPEN = ["open_help", "open_panel", "open_applet", "open_take", "idnow", "idauto"]      # HELP and SETTINGS are in the standard layout; APPLET is optional
+              "fault", "lpalarm", "lpmode", "fandn", "fanup", "flexknb", "open_help", "open_panel", "open_applet"]
+TB_OPEN = ["open_help", "open_panel", "open_applet", "open_take", "idnow", "idauto"]      # HELP, SETTINGS and APPLET are in the standard layout
 TB_IDS = set(TB_DEFAULT) | {"gap"} | set(TB_OPEN)
 
 
@@ -272,7 +319,7 @@ CUSTOM_MAX = 8
 CUSTOM_ITEMS_MAX = 31
 NUM_PRESETS = 4
 CUSTOM_BUTTONS = ["opr", "atu", "ant", "amp", "tune", "atutune", "sot", "key", "dummy", "fault",
-                  "lpalarm", "lpmode", "fandn", "fanup", "open_help", "open_panel", "open_applet", "open_take",
+                  "lpalarm", "lpmode", "fandn", "fanup", "flexknb", "open_help", "open_panel", "open_applet", "open_take",
                   "idnow", "idauto"]
 NUM_LINKS = ("", "dg_limit", "tune_timeout")      # a stored number, the over-drive limit, the TUNE auto-stop time
 
@@ -357,6 +404,61 @@ def clean_user_numbers(x):
 
 
 TEXT_CHOICES = ("auto", "small", "normal", "large")     # button text size in the Thetis windows (auto = fits the button)
+
+
+LOOK_FONTS = ("Verdana", "Arial", "Arial Black", "Arial Narrow", "Segoe UI", "Segoe UI Semibold", "Segoe UI Black", "Tahoma", "Trebuchet MS", "Franklin Gothic Medium", "Impact", "Calibri", "Lucida Console", "Consolas")
+
+
+def clean_look(x):
+    """Button look designer (Controls window): {} = not used. Same rules as kpa_thetis_setup.clean_look."""
+    if not isinstance(x, dict) or not x:
+        return {}
+
+    def hx(v, d):
+        return v.lower() if isinstance(v, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", v) else d
+
+    def num(v, d, lo, hi):
+        try:
+            return max(lo, min(hi, int(round(float(v)))))
+        except (TypeError, ValueError):
+            return d
+    size = num(x.get("size", 0), 0, 0, 48)
+    if 0 < size < 6:
+        size = 6
+    out = {"font": x.get("font") if x.get("font") in LOOK_FONTS else "Verdana", "bold": bool(x.get("bold")),
+           "size": size, "on": hx(x.get("on"), "#284096"), "off": hx(x.get("off"), "#141414"),
+           "border": hx(x.get("border"), "#5a5a5a"), "text": hx(x.get("text"), "#ffffff"),
+           "bw": num(x.get("bw", 3), 3, 0, 8), "radius": num(x.get("radius", 45), 45, 0, 50),
+           "short": bool(x.get("short")),
+           "tsize": max(6, num(x.get("tsize", 12), 12, 6, 48)), "ssize": max(6, num(x.get("ssize", 12), 12, 6, 48)),
+           "tgap": num(x.get("tgap", 0), 0, 0, 6)}
+    if x.get("uniform") and not size:
+        out["uniform"] = True                     # Auto, but the same text size on every button
+    if x.get("nostatus"):
+        out["nostatus"] = True                    # no status line
+    if x.get("merge"):
+        out["merge"] = True                       # the status goes in the title line
+    sp_ = "".join(c for c in "mfr" if c in str(x.get("spart", "mfr")))
+    if sp_ != "mfr":
+        out["spart"] = sp_                        # which parts the status shows: m = ON OPR, f = AMP frequency, r = RX level
+    if hx(x.get("back"), ""):
+        out["back"] = hx(x.get("back"), "")      # your own window colour (absent = the style's)
+    return out
+
+
+def clean_labels(x):
+    """your own button names: {button id: {"on": text, "off": text}} (same rules as kpa_thetis_setup.clean_labels)"""
+    out = {}
+    if not isinstance(x, dict):
+        return out
+    for k, v in x.items():
+        if k not in TB_IDS or k in ("gap", "title") or not isinstance(v, dict):
+            continue
+        d = {w: clean_label(v.get(w), "", 12) for w in ("on", "off")}
+        d = {w: t for w, t in d.items() if t}
+        if d:
+            out[k] = d
+    return out
 
 
 def clean_custom(x):
@@ -596,6 +698,33 @@ def autoid_next_mark(cfg, now):
     return float(t)
 
 
+def clean_lines(x):
+    """your own top lines: {"use": bool, "items": [{on, text, size, font, color, bold} x up to 4]} or {} when there are none"""
+    if not isinstance(x, dict) or not isinstance(x.get("items"), list):
+        return {}
+    names = {t[0] for t in TOP_TOKENS}
+    items = []
+    for i, it in enumerate(x["items"][:TOP_LINES_MAX]):
+        if not isinstance(it, dict):
+            continue
+        txt = "".join(c for c in str(it.get("text", "")) if 32 <= ord(c) < 127 and c not in "%|<>&\"").strip()[:80]
+        txt = re.sub(r"\{(\w*)\}", lambda m: ("$" + m.group(1).upper()) if m.group(1).upper() in names else "", txt)   # old {name} form
+        try:
+            sz = max(6, min(48, int(round(float(it.get("size", 12))))))
+        except (TypeError, ValueError):
+            sz = 12
+        col = str(it.get("color", ""))
+        if not re.match(r"^#[0-9a-fA-F]{6}$", col):
+            col = TOP_LINE_COLOURS[min(i, TOP_LINES_MAX - 1)]
+        items.append({"on": bool(it.get("on")), "text": txt, "size": sz,
+                      "font": it.get("font") if it.get("font") in LOOK_FONTS else "Verdana",
+                      "color": col.lower(), "bold": it.get("bold") is not False})
+    if not items:
+        return {}
+    return {"use": bool(x.get("use")), "items": items}
+
+
+
 def clean_thetis_buttons(tb):
     """settings value -> {"order": [...], "columns": n, "title": text} (standard layout if not usable)"""
     order, cols = list(TB_DEFAULT), 4
@@ -610,10 +739,20 @@ def clean_thetis_buttons(tb):
             cols = max(2, min(6, int(tb.get("columns", 4))))
         except (TypeError, ValueError):
             cols = 4
-    return {"order": order, "columns": cols, "tv": 1,
-            "title": clean_title(tb.get("title") if isinstance(tb, dict) else None, TITLE_CTRL),
-            "style": tb.get("style") if isinstance(tb, dict) and tb.get("style") in ("default", "legacy") else "legacy",
-            "text": tb.get("text") if isinstance(tb, dict) and tb.get("text") in TEXT_CHOICES else "auto"}
+    out = {"order": order, "columns": cols, "tv": 1,
+           "title": clean_title(tb.get("title") if isinstance(tb, dict) else None, TITLE_CTRL),
+           "style": tb.get("style") if isinstance(tb, dict) and tb.get("style") in ("default", "legacy") else "legacy",
+           "text": tb.get("text") if isinstance(tb, dict) and tb.get("text") in TEXT_CHOICES else "auto"}
+    look = clean_look(tb.get("look") if isinstance(tb, dict) else None)
+    if look:
+        out["look"] = look        # only present when the Button look designer is used
+    labels = clean_labels(tb.get("labels") if isinstance(tb, dict) else None)
+    if labels:
+        out["labels"] = labels    # only present when button names were changed
+    lines = clean_lines(tb.get("lines") if isinstance(tb, dict) else None)
+    if lines:
+        out["lines"] = lines      # only present when your own top lines were set up
+    return out
 
 
 def fit_status(s):
@@ -627,7 +766,7 @@ def fit_status(s):
     return (s if len(s) <= w else s[:w - 1] + "~").ljust(w)
 
 
-def setup_launch_cmd(bat, settings_file=""):
+def setup_launch_cmd(bat, settings_file="", extra=""):
     """Command line that opens Setup_Thetis_Containers.bat in its own window.
     cmd /c strips the outer pair of quotes when the line has several quoted parts,
     so the whole command is wrapped in one extra pair:  cmd /c ""x.bat" --settings "y""
@@ -635,6 +774,8 @@ def setup_launch_cmd(bat, settings_file=""):
     inner = '"%s"' % bat
     if settings_file:
         inner += ' --settings "%s"' % os.path.abspath(settings_file)
+    if extra:
+        inner += " " + extra
     return 'cmd.exe /c "%s"' % inner
 
 
@@ -812,7 +953,8 @@ MMIO_COMMANDS = {
 MMIO_COMMANDS.update({"KPA_ID_NOW": "autoid_now", "KPA_ID_ON": "autoid_on", "KPA_ID_OFF": "autoid_off",
                       "KPA_ID_TOGGLE": "autoid_toggle"})
 MMIO_COMMANDS["KPA_TAKE_CONTROL"] = "take_control_btn"
-MMIO_COMMANDS.update({"KPA_OPEN_HELP": "open_help", "KPA_OPEN_PANEL": "open_panel", "KPA_OPEN_APPLET": "applet_window"})
+MMIO_COMMANDS.update({"KPA_OPEN_HELP": "open_help", "KPA_OPEN_PANEL": "open_panel", "KPA_OPEN_APPLET": "applet_window",
+                      "KPA_OPEN_KNOB": "open_knob"})
 for _i in range(1, USER_PROGRAMS_MAX + 1):
     MMIO_COMMANDS["KPA_RUN_%d" % _i] = ("run_program", {"n": _i})
 for _i in range(1, USER_NUMBERS_MAX + 1):
@@ -1068,6 +1210,8 @@ class Amp:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.settimeout(0.4)
         self.lock = threading.Lock()
+        self.watch_only = False       # 3.0j: True = this bridge only reads the amp and sends it nothing
+        self.last_ctl = 0.0           # when this bridge last sent ^OS / ^TX / ^RX
 
     def set_addr(self, ip, port=None):
         self.addr = (ip, port or self.addr[1])
@@ -1103,6 +1247,11 @@ class Amp:
         if self.dry_run:
             self.log("DRY-RUN: would send %s" % cmd)
             return
+        if self.watch_only:
+            self.log("WATCH ONLY: %s not sent to the amp" % cmd, verbose=True)
+            return
+        if cmd[:3] in ("^OS", "^TX", "^RX"):
+            self.last_ctl = time.time()
         try:
             self.sock.sendto(cmd.encode("ascii"), self.addr)
             self.log("-> amp: %s" % cmd, verbose=True)
@@ -1907,15 +2056,19 @@ def find_app_browser():
 APPLET_PROC = [None]
 
 
-def applet_window_open():
-    p = APPLET_PROC[0]
+KNOB_PROC = [None]
+
+
+def applet_window_open(holder=None):
+    p = (holder or APPLET_PROC)[0]
     return bool(p and p.poll() is None)
 
 
-def close_applet_window():
-    """Close the Applet window this bridge opened (it runs in its own browser process)."""
-    p = APPLET_PROC[0]
-    APPLET_PROC[0] = None
+def close_applet_window(holder=None):
+    """Close the Applet (or knob) window this bridge opened (it runs in its own browser process)."""
+    holder = holder or APPLET_PROC
+    p = holder[0]
+    holder[0] = None
     if not (p and p.poll() is None):
         return
     try:
@@ -1928,26 +2081,132 @@ def close_applet_window():
         pass
 
 
-def open_applet_window(url, width, height, log):
-    """Open the Applet page as a small window of its own (no tabs, no address bar)."""
-    if applet_window_open():
-        return True, "The Applet window is already open"
+def applet_on_top(log, title="KPA1500 Applet"):
+    """Windows: keep the Applet window above the other windows (Thetis too) once it has opened."""
+    if os.name != "nt":
+        return
+    def work():
+        try:
+            import ctypes
+            u = ctypes.windll.user32
+            for _ in range(40):
+                h = u.FindWindowW(None, title)
+                if h:
+                    u.SetWindowPos(h, -1, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0040)   # HWND_TOPMOST, no move, no size, show
+                    u.SetForegroundWindow(h)
+                    return
+                time.sleep(0.25)
+        except Exception as e:
+            log("Applet: could not keep it on top (%s)" % e)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def open_applet_window(url, width, height, log, on_top=False, holder=None, name="Applet", title="KPA1500 Applet"):
+    """Open the Applet (or knob) page as a small window of its own (no tabs, no address bar)."""
+    holder = holder or APPLET_PROC
+    if applet_window_open(holder):
+        return True, "The %s window is already open" % name
     exe = find_app_browser()
     try:
         if exe:
             import tempfile
-            prof = os.path.join(tempfile.gettempdir(), "kpa1500_applet_profile")
-            APPLET_PROC[0] = subprocess.Popen([exe, "--app=" + url, "--window-size=%d,%d" % (width, height),
+            prof = os.path.join(tempfile.gettempdir(), "kpa1500_%s_profile" % name.lower())
+            holder[0] = subprocess.Popen([exe, "--app=" + url, "--window-size=%d,%d" % (width, height),
                                                "--user-data-dir=" + prof, "--no-first-run",
                                                "--no-default-browser-check"])
-            log("Applet window opened (%s)" % os.path.basename(exe))
-            return True, "The Applet window is open on the bridge computer"
+            log("%s window opened (%s)" % (name, os.path.basename(exe)))
+            if on_top:
+                applet_on_top(log, title)
+            return True, "The %s window is open on the bridge computer" % name
         import webbrowser
         webbrowser.open(url)
-        log("Applet opened in your normal browser (no Edge or Chrome found for a small window)")
-        return True, "The Applet opened in your browser (Edge or Chrome would give it a window of its own)"
+        log("%s opened in your normal browser (no Edge or Chrome found for a small window)" % name)
+        return True, "The %s opened in your browser (Edge or Chrome would give it a window of its own)" % name
     except (OSError, ValueError) as e:
-        return False, "Could not open the Applet window: %s" % e
+        return False, "Could not open the %s window: %s" % (name, e)
+
+
+KNOB_HTML = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FlexControl knob - KPA Bridge</title>
+<style>
+:root{--bg:#10141a;--panel:#1a212b;--text:#e6edf3;--dim:#9fb0c3;--acc:#3aa0ff;--ok:#2fbf71;--bad:#ef4f4f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:17px/1.4 "Segoe UI",system-ui,sans-serif;padding:14px;max-width:60rem}
+h1{font-size:1.4rem;margin:0 0 8px}
+.card{background:var(--panel);border-radius:10px;padding:12px 14px;margin:0 0 12px}
+.big{font-size:1.5rem;font-weight:700}
+.dim{color:var(--dim);font-size:.9rem}
+.ok{color:var(--ok)}.bad{color:var(--bad)}
+.tbl{display:grid;grid-template-columns:minmax(11rem,auto) minmax(14rem,1fr) auto;gap:8px 10px;align-items:center}
+.tbl .l.hit{color:var(--acc);font-weight:700}
+.tbl .kc{grid-column:2 / span 2}
+select,input,button{font:inherit;color:var(--text);background:#0c1117;border:1px solid #3a4656;border-radius:6px;padding:5px 8px;max-width:100%}
+button{cursor:pointer;background:#24405f}
+button:hover{background:#2d5380}
+.row{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin:6px 0}
+#msg{position:fixed;left:14px;bottom:14px;background:#24405f;border-radius:8px;padding:8px 14px;display:none}
+</style></head><body>
+<h1>FlexControl knob <span class="dim">(KPA Bridge __VERSION__)</span></h1>
+<div class="card">
+ <div class="big" id="now">--</div>
+ <div id="stat" class="dim">--</div>
+</div>
+<div class="card">
+ <div class="big" style="font-size:1.1rem">What each press does</div>
+ <div class="dim">Pick a new function for any press. It is saved at once. <b>Try</b> runs it now, as if you pressed it.</div>
+ <div class="tbl" id="tbl" style="margin-top:8px"></div>
+ <div class="row"><button id="def" type="button">Put all functions back to the defaults</button></div>
+</div>
+<div class="card">
+ <div class="big" style="font-size:1.1rem">Knob settings</div>
+ <div class="row">
+  <label>Port <select id="port"><option value="auto">Find it automatically</option><option value="">Off (not used)</option><option value="manual">On a port I type...</option></select></label>
+  <input type="text" id="portman" size="8" placeholder="COM7" style="display:none"><button id="portuse" type="button" style="display:none">Use</button>
+  <label title="How far the VFO moves when the knob is spun fast">Fast spin <select id="speed"><option value="1">x1</option><option value="2">x2</option><option value="4">x4</option><option value="8">x8</option></select></label>
+  <label>AF volume per click <select id="af"><option>1</option><option>2</option><option>5</option></select></label>
+  <label title="After this many seconds without touching the knob it goes back to VFO A tuning">Back to VFO A after <input type="text" id="ret" size="3" inputmode="numeric"> s (0 = never)</label>
+ </div>
+</div>
+<div id="msg"></div>
+<script type="application/json" id="knobcat">__KNOB_CATALOG__</script>
+<script>
+const $=id=>document.getElementById(id);
+const T=new URLSearchParams(location.search).get('t');const Q=T?('?t='+encodeURIComponent(T)):'';
+const KCAT=JSON.parse($('knobcat').textContent);const ROW={};let S=null;
+function say(t,ok){const m=$('msg');m.textContent=t||'';m.style.display=t?'block':'none';m.style.background=ok===false?'#7a2323':'#24405f';clearTimeout(say.t);say.t=setTimeout(()=>m.style.display='none',3500);}
+async function send(a,p){try{const r=await fetch('/api/cmd'+Q,{method:'POST',headers:{'Content-Type':'application/json','X-KPA':'1'},body:JSON.stringify({action:a,params:p||{}})});const j=await r.json();say(j.message||j.error,j.ok);}catch(e){say('Request failed: '+e,false);}refresh();}
+KCAT.events.forEach(ev=>{const id=ev[0];
+ const l=document.createElement('span');l.className='l';l.textContent=ev[1];$('tbl').appendChild(l);
+ const sel=document.createElement('select');sel.setAttribute('aria-label','Function for '+ev[1]);
+ const g={};KCAT.actions.forEach(a=>{let par=sel;if(a[2]){if(!g[a[2]]){g[a[2]]=document.createElement('optgroup');g[a[2]].label=a[2];sel.appendChild(g[a[2]]);}par=g[a[2]];}
+  const o=document.createElement('option');o.value=a[0];o.textContent=a[1];par.appendChild(o);});
+ sel.addEventListener('change',()=>{const t={};t[id]=sel.value;send('knob_set',{table:t});});$('tbl').appendChild(sel);
+ const tr=document.createElement('button');tr.type='button';tr.textContent='Try';tr.addEventListener('click',()=>send('knob_try',{event:id}));$('tbl').appendChild(tr);
+ const c=document.createElement('input');c.type='text';c.className='kc';c.placeholder='Custom: a Thetis CAT command like ZZMA1; or a TCI command like mute:true;';c.style.display='none';
+ c.addEventListener('change',()=>{const t={};t[id]=c.value.trim();send('knob_set',{custom:t});});$('tbl').appendChild(c);
+ ROW[id]={l:l,sel:sel,c:c};});
+function sync(s){const k=s.knob||{};if(!k.table)return;
+ const on=k.connected;
+ $('now').innerHTML=(on?'<span class="ok">Knob found</span>':'<span class="bad">Knob not found</span>')+' &nbsp; turning does: <b>'+((s.mm&&s.mm.knob_now)||k.mode_name||'--')+'</b>';
+ $('stat').textContent=(k.port===''?'The knob is switched off (Port: Off).':(on?('Connected on '+k.device+'.'):('Not connected: '+(k.error||'looking for it ...'))))+(k.last?('   Last press: '+k.last+' = '+k.last_text+(k.last_age!=null?' ('+k.last_age+' s ago)':'')):'');
+ KCAT.events.forEach(ev=>{const R=ROW[ev[0]],a=k.table[ev[0]];if(!R)return;
+  if(document.activeElement!==R.sel)R.sel.value=a;R.c.style.display=a==='custom'?'':'none';
+  if(document.activeElement!==R.c)R.c.value=(k.custom||{})[ev[0]]||'';
+  R.l.classList.toggle('hit',k.last_text===ev[1]&&k.last_age!=null&&k.last_age<3);});
+ const ps=$('port');if(document.activeElement!==ps&&document.activeElement!==$('portman')){const man=!!k.port&&k.port!=='auto';ps.value=man?'manual':k.port;$('portman').style.display=$('portuse').style.display=man?'':'none';if(man)$('portman').value=k.port;}
+ [['speed','speed'],['af','af_step'],['ret','return_s']].forEach(x=>{if(document.activeElement!==$(x[0]))$(x[0]).value=String(k[x[1]]);});}
+async function refresh(){try{const r=await fetch('/api/state'+Q);S=await r.json();sync(S);}catch(e){$('stat').textContent='The bridge is not answering ...';}}
+$('port').addEventListener('change',e=>{const v=e.target.value;if(v==='manual'){$('portman').style.display=$('portuse').style.display='';$('portman').focus();return;}send('knob_set',{port:v});});
+$('portuse').addEventListener('click',()=>{const v=$('portman').value.trim().replace(/^com/i,'COM');if(v)send('knob_set',{port:v});});
+$('speed').addEventListener('change',e=>send('knob_set',{speed:+e.target.value}));
+$('af').addEventListener('change',e=>send('knob_set',{af_step:+e.target.value}));
+$('ret').addEventListener('change',e=>send('knob_set',{return_s:+e.target.value||0}));
+$('def').addEventListener('click',()=>{if(confirm('Put the knob functions back to the defaults?'))send('knob_defaults');});
+refresh();setInterval(refresh,1000);
+</script></body></html>
+'''
 
 
 APPLET_HTML = r'''<!doctype html>
@@ -2032,6 +2291,7 @@ body.stale #app>*{opacity:.45}
   <div class="ban warn" id="bPort"></div>
   <div class="ban warn" id="bTake"></div>
   <div class="ban warn" id="bAmpDown"><span id="tAmpDown"></span> <button class="ib" id="bAmpFind" title="Search the network for the amplifier">Find amplifier</button></div>
+  <div class="ban warn" id="bPeer"><span id="tPeer"></span> <span id="pPeerBtns"></span></div>
   <div class="ban bad" id="bDown">BRIDGE NOT RUNNING - data frozen</div>
  </div>
  <div class="sec" id="s_telemetry" data-sec="telemetry"><h2>Telemetry</h2><div class="grid" id="gTel"></div></div>
@@ -2170,6 +2430,13 @@ function render(s){
  $('hFreq').textContent=m.amp_freq||'---';const bw=$('bFollow');if(m.amp_following===0&&/!/.test(m.amp_freq_line||'')){bw.textContent='Amp frequency: '+m.amp_freq_line;bw.classList.add('warn');}else{bw.textContent='Amp frequency: '+(m.amp_freq_line||'---')+(m.amp_following===1?'  (follows the radio)':'');bw.classList.remove('warn');}
  const bf=$('bFault');if(m.amp_fault){bf.textContent='FAULT: '+(m.amp_fault_text||m.amp_fault);bf.classList.add('show');}else bf.classList.remove('show');
  const bn=$('bNoAnt');if(m.noant==1){bn.textContent=m.noant_text||'ANTENNA?';bn.classList.add('show');}else bn.classList.remove('show');
+ {const bp=$('bPeer'),pr=s.peers||{},ig=pr.ignored||[];const lst=(pr.list||[]).filter(p=>ig.indexOf(p.id)<0);
+  const same=lst.filter(p=>p.same_amp);let msg='',btn=[];
+  const pd=p=>p.host+' ('+p.ip+', v'+p.ver+'; amp '+(p.amp_ok?'connected':'NOT connected')+'; radio '+(p.radio_program||'none')+(p.tci_ok?' connected':' not connected')+(p.flex_ok?'; FlexRadio linked':'')+'; '+(p.mode==='watch'?'WATCH ONLY':'in control')+')';
+  if(pr.taken_by){msg='THIS BRIDGE WAS TAKEN OVER by '+pr.taken_by.host+' ('+pr.taken_by.ip+') at '+pr.taken_by.when+'. It is WATCH ONLY: it reads the amp and sends it nothing.';btn=[['Take back control','peer_takeover'],['Keep watching','peer_ignore']];}
+  else if(pr.watch_only){msg='WATCH ONLY: this bridge reads the amp and sends it nothing.';btn=[['Resume control','peer_resume']];}
+  else if(same.length){msg='ANOTHER KPA BRIDGE IS ON THE SAME AMP: '+same.map(pd).join(' | ')+'. Both can send Standby or key commands during a tune.';btn=[['Take control (other stands down)','peer_takeover'],['Watch only (stop sending here)','peer_watch'],['Hide this warning','peer_ignore']];}
+  if(msg){$('tPeer').textContent=msg;const pb=$('pPeerBtns');pb.textContent='';btn.forEach(b=>{const e=document.createElement('button');e.className='ib';e.textContent=b[0];e.onclick=async()=>{const j=await post(b[1]);toast((j.ok?'':'Refused: ')+(j.message||b[1]));};pb.appendChild(e);});bp.classList.add('show');}else bp.classList.remove('show');}
  {const ba=$('bAmpDown');if(s.amp===false&&!s.dry_run&&!amp_busy){$('tAmpDown').textContent='Amplifier not answering at '+(s.amp_ip||'?')+'.';ba.classList.add('show');}else if(!amp_busy)ba.classList.remove('show');}
  const bt=$('bTake');if(bt){if(s.take_warn){bt.textContent=s.take_warn;bt.classList.add('show');}else bt.classList.remove('show');}
  const bp=$('bPort');if(m.portwarn==1){bp.textContent=m.portwarn_text||'A WINDOWS RESERVED PORT BLOCKS THETIS - see Help';bp.classList.add('show');}else bp.classList.remove('show');
@@ -2362,6 +2629,243 @@ def port_problems(udp_ranges, tcp_ranges, mmio_port, mmio_listen, web_port, butt
     return out
 
 
+
+# --------------------------------------------------------------------------
+# 3.0j: other KPA Bridges on the network (UDP broadcast beacons on PEER_PORT)
+# --------------------------------------------------------------------------
+PEER_PORT = 41501
+PEER_BEACON_S = 4.0
+PEER_STALE_S = 15.0
+
+
+class PeerLink:
+    """Finds other KPA Bridges on the local network. Every bridge announces itself every few seconds
+    (computer, version, amp, and what it is connected to) and listens for the others. If another bridge
+    controls the same amp, the panel offers: take control, watch only, or keep both. A bridge that is
+    told to stand down goes WATCH ONLY (reads the amp, sends it nothing) and shows a clear warning."""
+
+    def __init__(self, bridge):
+        self.b = bridge
+        self.id = "%08x" % random.getrandbits(32)
+        self.host = socket.gethostname().split(".")[0]
+        self.peers = {}               # id -> {"d": beacon dict, "seen": time, "ip": address}
+        self.lock = threading.Lock()
+        self.sock = None
+        self.watch_only = False
+        self.watch_why = ""           # "you" or "taken"
+        self.taken_by = None          # {"host","ip","when"} when another bridge told us to stand down
+        self.ignored = set()
+        self.sent_flag = False
+
+    # ---- what we announce --------------------------------------------------
+    def beacon(self):
+        b = self.b
+        try:
+            flex = bool(b.flex_ready())
+        except Exception:
+            flex = False
+        try:
+            radio = b.radio_label() if b.tci_ok else ""
+        except Exception:
+            radio = ""
+        return {"kpa_bridge": 1, "id": self.id, "host": self.host, "ver": VERSION,
+                "amp": b.amp.addr[0], "amp_ok": bool(b.amp_ok), "tci_ok": bool(b.tci_ok),
+                "radio_program": radio, "tci_device": (getattr(b, "tci_device", "") or ""),
+                "flex_ok": flex, "mode": "watch" if self.watch_only else "active", "t": time.time()}
+
+    # ---- sockets -----------------------------------------------------------
+    def start(self):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if hasattr(socket, "SO_REUSEPORT"):
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except OSError:
+                    pass
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            s.bind(("", PEER_PORT))
+            s.settimeout(1.0)
+            self.sock = s
+        except OSError as e:
+            self.b.log("Other-bridge detection is OFF: could not open UDP port %d (%s)" % (PEER_PORT, e))
+            return
+        threading.Thread(target=self.recv_loop, daemon=True).start()
+        threading.Thread(target=self.send_loop, daemon=True).start()
+
+    def targets(self):
+        t = {"255.255.255.255"}
+        try:
+            for ip in local_ipv4s(self.b.amp.addr[0]):
+                if ip:
+                    t.add(ip.rsplit(".", 1)[0] + ".255")
+        except Exception:
+            pass
+        return sorted(t)
+
+    def send(self, msg, to_ip=None):
+        if not self.sock:
+            return
+        data = json.dumps(msg).encode("utf-8")
+        for dst in ([to_ip] if to_ip else self.targets()):
+            try:
+                self.sock.sendto(data, (dst, PEER_PORT))
+            except OSError:
+                pass
+
+    def send_loop(self):
+        while not self.b.stop.is_set():
+            try:
+                self.send(self.beacon())
+                self.expire()
+            except Exception as e:
+                self.b.log("Other-bridge announcement error: %s" % e, verbose=True)
+            self.b.stop.wait(PEER_BEACON_S)
+
+    def recv_loop(self):
+        while not self.b.stop.is_set():
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                self.b.stop.wait(1.0)
+                continue
+            try:
+                self.handle(json.loads(data.decode("utf-8", "replace")), addr[0])
+            except Exception:
+                pass
+
+    # ---- incoming ----------------------------------------------------------
+    def same_amp(self, d):
+        return bool(d.get("amp")) and d.get("amp") == self.b.amp.addr[0]
+
+    def handle(self, m, ip):
+        if not isinstance(m, dict) or m.get("kpa_bridge") != 1 or m.get("id") == self.id:
+            return
+        if m.get("cmd") == "standdown":
+            if m.get("to") == self.id and not self.watch_only:
+                self.set_watch(True, why="taken", by={"host": str(m.get("host", "?")), "ip": ip})
+            return
+        now = time.time()
+        with self.lock:
+            new = m["id"] not in self.peers
+            self.peers[m["id"]] = {"d": m, "seen": now, "ip": ip}
+        sig = (m.get("amp"), m.get("amp_ok"), m.get("tci_ok"), m.get("radio_program"), m.get("flex_ok"),
+               m.get("mode"), m.get("ver"))
+        if new or getattr(self, "_sig", {}).get(m["id"]) != sig:
+            if not hasattr(self, "_sig"):
+                self._sig = {}
+            self._sig[m["id"]] = sig
+            self.announce(m, ip, new)
+
+    def describe(self, d, ip):
+        yn = lambda v: "yes" if v else "no"
+        return ("%s (%s), version %s, amp %s (amp connected: %s), radio program: %s (connected: %s), "
+                "FlexRadio link: %s, %s" % (
+                    d.get("host", "?"), ip, d.get("ver", "?"), d.get("amp", "?"), yn(d.get("amp_ok")),
+                    d.get("radio_program") or d.get("tci_device") or "none", yn(d.get("tci_ok")),
+                    yn(d.get("flex_ok")), "WATCH ONLY" if d.get("mode") == "watch" else "in control"))
+
+    def announce(self, d, ip, new):
+        txt = self.describe(d, ip)
+        if self.same_amp(d):
+            self.b.log("!! ANOTHER KPA BRIDGE IS ON THE SAME AMP: %s" % txt)
+            if new:
+                self.b.log("   Options: (1) TAKE CONTROL - the other bridge is told to stand down and goes watch only; "
+                           "(2) WATCH ONLY - this bridge stops sending to the amp; (3) keep both running (not "
+                           "recommended: both can send Standby / key commands during a tune); (4) close the other "
+                           "bridge on %s. Use the buttons in the panel." % d.get("host", "that computer"))
+        else:
+            self.b.log("Another KPA Bridge is on the network (different amp): %s" % txt)
+
+    def expire(self):
+        now = time.time()
+        with self.lock:
+            gone = [k for k, v in self.peers.items() if now - v["seen"] > PEER_STALE_S]
+            for k in gone:
+                v = self.peers.pop(k)
+                self.b.log("The other KPA Bridge on %s (%s) is gone (no announcement for %d s)" % (
+                    v["d"].get("host", "?"), v["ip"], PEER_STALE_S))
+                if hasattr(self, "_sig"):
+                    self._sig.pop(k, None)
+
+    # ---- state -------------------------------------------------------------
+    def set_watch(self, on, why="you", by=None):
+        b = self.b
+        if on and not self.watch_only:
+            try:
+                b.key_release("this bridge goes WATCH ONLY")
+            except Exception:
+                pass
+            self.watch_only = True
+            self.watch_why = why
+            b.amp.watch_only = True
+            if why == "taken":
+                self.taken_by = {"host": by.get("host", "?"), "ip": by.get("ip", "?"),
+                                 "when": time.strftime("%H:%M:%S")}
+                b.log("!! THIS BRIDGE WAS TAKEN OVER by %s (%s). It is WATCH ONLY now: it reads the amp and "
+                      "sends it nothing. Press 'Take back control' in the panel to control the amp again." % (
+                          by.get("host", "?"), by.get("ip", "?")))
+            else:
+                b.log("WATCH ONLY: this bridge reads the amp and sends it nothing (you chose this)")
+        elif not on and self.watch_only:
+            self.watch_only = False
+            b.amp.watch_only = False
+            self.taken_by = None
+            b.log("Control resumed: this bridge sends commands to the amp again")
+        return True
+
+    def take_control(self):
+        """tell every other bridge on the same amp to stand down, then take control here"""
+        targets = []
+        with self.lock:
+            for k, v in self.peers.items():
+                if self.same_amp(v["d"]):
+                    targets.append((k, v["ip"], v["d"].get("host", "?"), v["d"].get("ver", "?")))
+        if not targets:
+            return False, "No other bridge on the same amp was found"
+        if self.watch_only:
+            self.set_watch(False)
+        for k, ip, host, ver in targets:
+            for _ in range(3):
+                self.send({"kpa_bridge": 1, "id": self.id, "cmd": "standdown", "to": k,
+                           "host": self.host, "amp": self.b.amp.addr[0]})
+                self.send({"kpa_bridge": 1, "id": self.id, "cmd": "standdown", "to": k,
+                           "host": self.host, "amp": self.b.amp.addr[0]}, to_ip=ip)
+                time.sleep(0.25)
+            self.b.log("Told the bridge on %s (%s, version %s) to stand down - waiting for its answer" % (host, ip, ver))
+        threading.Thread(target=self._check_stood_down, args=([t[0] for t in targets],), daemon=True).start()
+        return True, "Asked %d other bridge(s) to stand down; this bridge is in control" % len(targets)
+
+    def _check_stood_down(self, ids):
+        time.sleep(PEER_BEACON_S + 2.0)
+        with self.lock:
+            for k in ids:
+                v = self.peers.get(k)
+                if not v:
+                    self.b.log("The other bridge is no longer announcing (closed?)")
+                elif v["d"].get("mode") == "watch":
+                    self.b.log("%s confirmed: it is WATCH ONLY now" % v["d"].get("host", "?"))
+                else:
+                    self.b.log("!! %s did NOT stand down (an older bridge version cannot listen for this). "
+                               "Close that bridge on %s, or update it." % (v["d"].get("host", "?"), v["d"].get("host", "?")))
+
+    def state(self):
+        now = time.time()
+        with self.lock:
+            lst = []
+            for k, v in self.peers.items():
+                d = v["d"]
+                lst.append({"id": k, "host": d.get("host", "?"), "ip": v["ip"], "ver": d.get("ver", "?"),
+                            "amp": d.get("amp"), "same_amp": self.same_amp(d), "amp_ok": bool(d.get("amp_ok")),
+                            "tci_ok": bool(d.get("tci_ok")), "radio_program": d.get("radio_program") or d.get("tci_device") or "",
+                            "flex_ok": bool(d.get("flex_ok")), "mode": d.get("mode", "active"),
+                            "age": round(now - v["seen"], 1)})
+        return {"list": lst, "watch_only": self.watch_only, "watch_why": self.watch_why,
+                "taken_by": self.taken_by, "ignored": sorted(self.ignored), "me": self.host}
+
+
 class Bridge:
     def __init__(self, a, quiet=False):
         self.a = a
@@ -2371,6 +2875,7 @@ class Bridge:
         self._saved_settings = load_settings(a.settings_file) if a.settings_file else {}
         ip0, self.amp_ip_source = resolve_amp_ip(a.amp_ip, self._saved_settings.get("amp_ip"))
         self.amp = Amp(ip0, a.amp_port, a.dry_run, self.log)
+        self.peer = PeerLink(self)
         self.found_amps = []
         self.finding = False
         self._t0 = time.time()
@@ -3029,10 +3534,16 @@ class Bridge:
         if self.transmitting():
             if s is None:
                 s = self._txs = {"t": now, "fwd": 0, "pin": 0, "swr": 1.0, "tq": None, "tq_t": 0.0,
-                                 "radio": self.active_radio() or "?"}
+                                 "radio": self.active_radio() or "?", "mode0": self.mode, "mode_min": self.mode}
+                self._noresend_logged = False
             if (self.fwd or 0) >= s["fwd"]:
                 s["fwd"], s["swr"] = self.fwd or 0, self.swr or 1.0
-            s["pin"] = max(s["pin"], self.pin or 0)
+            try:
+                s["pin"] = max(s["pin"], self.drive_info()[0])
+            except Exception:
+                s["pin"] = max(s["pin"], self.pin or 0)
+            if self.mode == 0:
+                s["mode_min"] = 0
             s["last"] = now
             if self.amp_ok and now - s["tq_t"] >= 1.0 and now - s["t"] >= 0.5:
                 s["tq_t"] = now
@@ -3044,9 +3555,12 @@ class Bridge:
             dur = s["last"] - s["t"]
             if dur >= 0.5:
                 keyed = {None: "not read", 0: "NOT KEYED", 1: "keyed by software (^TX)", 2: "keyed by the KEY IN line"}.get(s["tq"], "?")
-                self.log("Transmit ended: %s, %.1f s, peak %d W out, drive %d W, SWR %.1f, amp %s, key mode %s"
-                         % ("FlexRadio" if s["radio"] == "flex" else "Thetis", dur, s["fwd"], s["pin"], s["swr"],
-                            keyed, self.key_mode))
+                md = {1: "OPERATE", 0: "STANDBY", None: "?"}
+                modetxt = ("amp mode %s" % md[s["mode0"]]) if s["mode_min"] == s["mode0"] else \
+                          ("amp mode %s -> DROPPED TO %s during transmit" % (md[s["mode0"]], md[s["mode_min"]]))
+                self.log("Transmit ended: %s, %.1f s, peak %d W out, drive %d W, SWR %.1f, amp %s, %s, key mode %s"
+                         % ("FlexRadio" if s["radio"] == "flex" else self.radio_label(), dur, s["fwd"], s["pin"], s["swr"],
+                            keyed, modetxt, self.key_mode))
 
     def drive_guard_loop(self):
         while True:
@@ -3836,6 +4350,13 @@ class Bridge:
                 self.log("Amp left in STANDBY after tune: no antenna? (press DUMMY OK if a dummy "
                          "load is connected)")
             elif saved == 1:
+                # 3.0ic: do not go back to OPERATE while the radio is still sending RF (a burst of full power got through)
+                t0 = time.time()
+                while self.transmitting() and time.time() - t0 < 2.5 and not self.a.dry_run:
+                    time.sleep(0.05)
+                if time.time() - t0 > 0.1:
+                    self.log("Waited %.1f s for the radio's RF to stop before putting the amp back to OPERATE"
+                             % (time.time() - t0))
                 self.amp.set("^OS1;")
                 if not self.a.dry_run:
                     self.ingest("^OS;", self.amp.get("^OS;"))
@@ -3937,7 +4458,37 @@ class Bridge:
         elif cmd == "^OS;":
             m = re.match(r"\^OS([01]);", r, re.I)
             if m:
-                self.mode, self.mode_time = int(m.group(1)), time.time()
+                newmode = int(m.group(1))
+                if self.mode is not None and newmode != self.mode:
+                    # 3.0ia diagnostic: say when and in what situation the amp changed mode
+                    try:
+                        tx = bool(self.transmitting())
+                    except Exception:
+                        tx = None
+                    self.log("Amp mode changed: %s -> %s  (radio transmitting: %s, amp ATU tuning: %s, "
+                             "amp fault code: %s, software key: %s)%s" % (
+                                 "OPERATE" if self.mode == 1 else "STANDBY",
+                                 "OPERATE" if newmode == 1 else "STANDBY",
+                                 {True: "yes", False: "no", None: "?"}[tx],
+                                 {True: "yes", False: "no", None: "?"}[self.atu_tuning],
+                                 "%02X" % self.fault if self.fault is not None else "?",
+                                 self.key_mode,
+                                 "" if time.time() - self.amp.last_ctl < 4.0 else
+                                 "  [this bridge sent no mode or key command in the last 4 s - "
+                                 "the amp itself, its front panel or ANOTHER BRIDGE/PROGRAM did this]"))
+                if self.mode == 1 and newmode == 0 and not self.a.dry_run:
+                    # 3.0ic diagnostic: ask the amp at once what it says (the fault code is only polled once per round)
+                    def _ask(self=self):
+                        try:
+                            fl = self.amp.get("^FL;")
+                            tq = self.amp.get("^TQ;")
+                            si = self.amp.get("^SI;")
+                            self.log("Amp drop check: ^FL -> %r, ^TQ -> %r, ^SI -> %r, amp input %s W, amp out %s W, "
+                                     "radio %s W" % (fl, tq, si, self.pin, self.fwd, self.radio_fwd))
+                        except Exception as e:
+                            self.log("Amp drop check failed: %s" % e)
+                    threading.Thread(target=_ask, daemon=True).start()
+                self.mode, self.mode_time = newmode, time.time()
         elif cmd == "^PWI;":
             m = re.match(r"\^PWI\s*(\d+);", r, re.I)
             if m:
@@ -4047,6 +4598,22 @@ class Bridge:
             name = "ant2" if self.ant == 1 else "ant1"
         elif name == "toggle_sot":
             name = "sot_off" if self.standby_on_tune else "sot_on"
+        if name == "peer_watch":
+            self.peer.set_watch(True, why="you")
+            return True, "WATCH ONLY: this bridge now sends nothing to the amp"
+        if name == "peer_resume":
+            self.peer.set_watch(False)
+            return True, "Control resumed: this bridge sends commands to the amp again"
+        if name == "peer_takeover":
+            return self.peer.take_control()
+        if name == "peer_ignore":
+            for p in self.peer.state()["list"]:
+                self.peer.ignored.add(p["id"])
+            return True, "Warning hidden until another bridge appears"
+        if self.peer.watch_only and name in ("operate", "standby", "atu_inline", "atu_bypass", "ant1", "ant2",
+                                             "ant_next", "clear_fault", "power_off", "tune", "atu_tune",
+                                             "toggle_operate", "toggle_atu", "toggle_ant"):
+            return False, "Refused: this bridge is WATCH ONLY (it sends nothing to the amp). Press 'Take control' or 'Resume control' first"
         simple = {
             "operate": ("^OS1;", "^OS;"), "standby": ("^OS0;", "^OS;"),
             "atu_inline": ("^AMI;", "^AM;"), "atu_bypass": ("^AMB;", "^AM;"),
@@ -4285,6 +4852,12 @@ class Bridge:
             if name == "thetis_buttons_default":
                 tb = {"order": list(TB_DEFAULT), "columns": 4, "tv": 1, "title": self.thetis_buttons["title"],
                       "style": self.thetis_buttons.get("style", "legacy"), "text": self.thetis_buttons.get("text", "auto")}
+                if self.thetis_buttons.get("look"):
+                    tb["look"] = self.thetis_buttons["look"]
+                if self.thetis_buttons.get("labels"):
+                    tb["labels"] = self.thetis_buttons["labels"]
+                if self.thetis_buttons.get("lines"):
+                    tb["lines"] = self.thetis_buttons["lines"]
             else:
                 params = dict(params)
                 params.setdefault("order", self.thetis_buttons["order"])
@@ -4292,6 +4865,12 @@ class Bridge:
                 params.setdefault("title", self.thetis_buttons["title"])
                 params.setdefault("style", self.thetis_buttons.get("style", "legacy"))
                 params.setdefault("text", self.thetis_buttons.get("text", "auto"))
+                if self.thetis_buttons.get("look"):
+                    params.setdefault("look", self.thetis_buttons["look"])
+                if self.thetis_buttons.get("labels"):
+                    params.setdefault("labels", self.thetis_buttons["labels"])
+                if self.thetis_buttons.get("lines"):
+                    params.setdefault("lines", self.thetis_buttons["lines"])
                 params["tv"] = 1
                 if not isinstance(params.get("order"), list) or not [
                         x for x in params["order"] if x in TB_IDS and x not in ("gap", "title")]:
@@ -4381,6 +4960,17 @@ class Bridge:
                 ok, msg = True, "Opening the settings page"
             except Exception as e:
                 ok, msg = False, "Could not open the settings page (%s)" % e
+        elif name == "open_knob":
+            if applet_window_open(KNOB_PROC):          # a second press puts it away again
+                close_applet_window(KNOB_PROC)
+                ok, msg = True, "The knob window is closed"
+            else:
+                host = self.a.web_bind
+                if host in ("0.0.0.0", "", "localhost"):
+                    host = "127.0.0.1"
+                port = self.web.server_address[1] if self.web else self.a.web_port
+                ok, msg = open_applet_window("http://%s:%d/knob" % (host, port), 760, 860, self.log, on_top=True,
+                                             holder=KNOB_PROC, name="Knob", title="FlexControl knob - KPA Bridge")
         elif name == "open_help":
             self.open_help()
             ok, msg = True, "Opening the help"
@@ -4416,6 +5006,25 @@ class Bridge:
                                  "questions there: it offers to close Thetis for you (the normal way, Thetis "
                                  "saves its settings), makes a backup, rebuilds the windows and offers to "
                                  "start Thetis again.")
+            self.log(msg)
+        elif name == "thetis_make_dat":
+            here = os.path.dirname(os.path.abspath(__file__))
+            bat = os.path.join(here, "Setup_Thetis_Containers.bat")
+            if self.thetis_remote():
+                return False, ("Thetis runs on another computer: run  python3 kpa_thetis_setup.py --make-dat  there "
+                               "(with --bridge-host and this computer's address). See the Help.")
+            if os.name != "nt":
+                return False, "Only on Windows: run  python3 kpa_thetis_setup.py --make-dat  on the Thetis computer"
+            if not os.path.exists(bat):
+                return False, "Setup_Thetis_Containers.bat is not in %s - run the installer again" % here
+            if self.a.dry_run:
+                ok, msg = True, "DRY-RUN: would open the container file maker"
+            else:
+                cmd = setup_launch_cmd(bat, self.a.settings_file, "--make-dat")
+                self.log("Opening the container file maker: %s" % cmd, verbose=True)
+                subprocess.Popen(cmd, cwd=here, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+                ok, msg = True, ("Making the container file in a new window on the bridge computer. Thetis (or SDR-VST3) "
+                                 "stays open. When it says Done, load the file in the program's Container Manager.")
             self.log(msg)
         elif name == "web_password":
             params = params if isinstance(params, dict) else {}
@@ -4620,7 +5229,11 @@ class Bridge:
             ok, msg = True, "Applet look saved"
         elif name == "applet_window":
             sk = self.applet_skin
-            ok, msg = open_applet_window(self.applet_url(), sk["width"], sk["height"], self.log)
+            if applet_window_open():              # a second press puts it away again
+                close_applet_window()
+                ok, msg = True, "The Applet window is closed"
+            else:
+                ok, msg = open_applet_window(self.applet_url(), sk["width"], sk["height"], self.log, on_top=True)
         elif name == "quit_bridge":
             self.log("Quit requested (panel or a newer copy of the bridge)")
             threading.Timer(0.5, lambda: setattr(self, "quit", True)).start()
@@ -5103,6 +5716,7 @@ class Bridge:
             "applet_skin": self.applet_skin,
             "noant": self.noant_state(), "noant_limits": dict(self.noant_limits),
             "drive_guard": self.drive_guard_state(),
+            "peers": self.peer.state(),
             "port_warn": self.port_warn,
             "key_mode": self.key_mode, "key_tq": self.key_tq, "key_sent": self.key_sent,
             "noant_defaults": dict(NOANT_DEFAULTS),
@@ -5366,6 +5980,7 @@ class Bridge:
             self.amp.set("^TX%d;" % KEY_TX_TIMEOUT)
             self.key_last = time.time()
             if not self.key_sent:
+                self.key_first_t = time.time()
                 self.log("Software key: ^TX sent (amp keyed)")
             self.key_sent = True
 
@@ -5404,11 +6019,18 @@ class Bridge:
             self.log("Software key back on after TUNE")
             self.key_follow()
 
+    def key_wait_rf(self):
+        """3.0id test: in a TUNE, hold the software key until the radio really sends RF (>= 2 W)"""
+        return bool(KEY_AFTER_RF_TUNE and self.tune_active and (self.radio_fwd or 0) < 2.0
+                    and (self.fwd or 0) <= 5 and not self.key_sent)
+
     def key_follow(self):
         """called the moment the radio program reports transmit on or off"""
         if self.key_mode != "software" or self.key_hold:
             return
         if self.radio_tx():
+            if self.key_wait_rf():
+                return                 # key_loop sends ^TX a moment later, when RF shows up
             self.key_on()
         else:
             self.key_release()
@@ -5423,7 +6045,8 @@ class Bridge:
             try:
                 rtx = self.radio_tx()
                 if rtx and (not self.key_sent or now - self.key_last > KEY_REFRESH):
-                    self.key_on()
+                    if not self.key_wait_rf():
+                        self.key_on()
                 elif not rtx and self.key_sent:
                     self.key_release("safety check: radio is not transmitting")
                 if self.key_sent and now - last_tq > 0.5 and self.amp_ok:
@@ -5431,9 +6054,19 @@ class Bridge:
                     r = self.amp.get("^TQ;")
                     m = re.match(r"\^TQ\s*(\d)", r or "")
                     self.key_tq = int(m.group(1)) if m else None
+                    # 3.0ib diagnostic: first 5 s of every key-down, one line per check
+                    kt = now - getattr(self, "key_first_t", 0)
+                    if rtx and kt < 5.0:
+                        self.log("Key watch +%.1fs: ^TQ%s, amp mode %s, amp out %d W, amp input %d W, radio %d W" % (
+                            kt, self.key_tq, {1: "OPERATE", 0: "STANDBY", None: "?"}[self.mode],
+                            self.fwd or 0, self.pin or 0, self.radio_fwd or 0), verbose=True)
                     if rtx and self.key_tq in (0, 2) and now - self.key_last > 0.6:
-                        self.log("Software key: the amp does not report keyed (^TQ%s) - sending ^TX again" % self.key_tq)
-                        self.key_on()
+                        if KEY_RESEND:
+                            self.log("Software key: the amp does not report keyed (^TQ%s) - sending ^TX again" % self.key_tq)
+                            self.key_on()
+                        elif not getattr(self, "_noresend_logged", False):
+                            self._noresend_logged = True
+                            self.log("Software key: the amp does not report keyed (^TQ%s) - NOT sending ^TX again (3.0ib test)" % self.key_tq)
             except Exception as e:
                 self.log("Software key loop error: %s" % e)
         self.key_release("bridge stopping")
@@ -5531,6 +6164,11 @@ class Bridge:
                                "text/html; charset=utf-8")
                 elif path == "/help":
                     self._send(200, render_help_html(), "text/html; charset=utf-8")
+                elif path == "/knob":
+                    self._send(200, KNOB_HTML.replace("__VERSION__", VERSION).replace(
+                        "__KNOB_CATALOG__", json.dumps({"events": KNOB_EVENTS, "actions": [a[:3] for a in KNOB_ACTIONS],
+                                                        "modes": {k: v[0] for k, v in KNOB_MODES.items()},
+                                                        "defaults": KNOB_DEFAULT_TABLE})), "text/html; charset=utf-8")
                 elif path == "/applet":
                     self._send(200, APPLET_HTML.replace("__VERSION__", VERSION), "text/html; charset=utf-8")
                 elif path == "/api/ports":
@@ -5717,6 +6355,8 @@ class Bridge:
         threading.Thread(target=self.drive_guard_loop, daemon=True).start()
         threading.Thread(target=self.key_loop, daemon=True).start()
         threading.Thread(target=self.autoid_loop, daemon=True).start()
+        if not self.a.dry_run:
+            self.peer.start()
         if self.radio_pref == "nereus":
             self.start_cat_link()
         if getattr(self.a, "applet", False) and self.web and not self.a.no_web:
@@ -5734,6 +6374,7 @@ class Bridge:
             print("\nStopping.")
             self.stop.set()
             close_applet_window()
+            close_applet_window(KNOB_PROC)
             if self.cat_link:
                 self.cat_link.close()
             if self.lp:
@@ -5745,6 +6386,7 @@ class Bridge:
             print("\nStopping.")
             self.stop.set()
             close_applet_window()
+            close_applet_window(KNOB_PROC)
             if self.lp:
                 self.lp.stop.set()
             if self.knob:
@@ -5884,6 +6526,7 @@ MMIO_CMD_HELP = {
     "KPA_OPEN_HELP": "Show this help in the browser (on the bridge computer)",
     "KPA_OPEN_PANEL": "Open the browser panel with all the settings (on the bridge computer)",
     "KPA_OPEN_APPLET": "Open the Applet window",
+    "KPA_OPEN_KNOB": "Open the FlexControl knob info and setup (the FlexKnb button)",
     "KPA_ID_NOW": "Auto ID: play the recorded station ID through the radio now (Thetis / SDR-VST3 recorder slot)",
     "KPA_ID_ON": "Auto ID: switch the timed ID on",
     "KPA_ID_OFF": "Auto ID: switch the timed ID off",
@@ -6257,6 +6900,22 @@ def help_sections():
            "in control. Several knobs on different computers, and automatic detection of which program is running, "
            "come in a later version."),
     ]))
+    S.append(("peers", "Two bridges on one amplifier (3.0j)", [
+        _P("You may have KPA Bridge on more than one computer, for example at two sites, or one left running by mistake. "
+           "Every bridge now announces itself on the local network every few seconds (a small UDP broadcast on port "
+           "**41501**: computer name, version, amplifier address, radio program and whether it is connected) and listens "
+           "for the others. Nothing needs to be set up."),
+        _P("If another bridge is on the **same amplifier**, the panel shows a warning with the other computer, its radio "
+           "program and what it is connected to. Two bridges can both send Standby or key commands during a tune, so "
+           "choose one:"),
+        _UL("**Take control** - the other bridge is told to stand down and goes WATCH ONLY. This bridge is in charge.",
+            "**Watch only** - this bridge stops sending anything to the amplifier and only reads it.",
+            "**Hide** - keep both running and hide the warning until another bridge appears (not recommended)."),
+        _P("A bridge that is WATCH ONLY says so clearly and shows a **Resume control** button. A bridge that was taken over "
+           "shows who took it, with **Take back control** and **Keep watching**. A bridge on a *different* amplifier is "
+           "only listed in the log. If the beacons do not get through, allow UDP port 41501 in the Windows firewall."),
+        _NOTE("This is different from several radio computers on one bridge (see the section before this one)."),
+    ]))
     S.append(("window", "6. The bridge window", [
         _P("The window shows one status line that updates twice a second, for example:"),
         _CODE("TCI:ok AMP:ok | 14.025 MHz | OPERATE ATU:I ANT:1 | Fwd 0W SWR 1.0 | Drive 0W | 31 C | Fault --"),
@@ -6487,6 +7146,11 @@ def help_sections():
            "it. Modes: " + "; ".join("**%s** (LEDs %s)" % (v[0], v[1]) for v in KNOB_MODES.values()) + ". "
            "VFO and RIT/XIT use Thetis' own tuning step; spun fast, the VFO moves faster (**Fast spin**). "
            "**Back to VFO A after** returns to VFO tuning by itself when the knob is not touched."),
+        _P("**The knob page.** The **FlexKnb** button in the Thetis Controls window opens a page of its own "
+           "(`http://127.0.0.1:8080/knob`). It shows whether the knob is found, what turning it does now and the last "
+           "press, a list of all 12 presses (knob press, buttons 1 to 3; tap, double tap, long) with a drop-down for each "
+           "function, **Try**, a box for a custom command, and the port, fast-spin, AF-step and return-time settings. "
+           "Every change is saved at once, and it is the same setting as Settings > FlexControl tuning knob."),
         _TABLE(["Press", "Default function"], [[n, KNOB_ACTION_MAP[KNOB_DEFAULT_TABLE[e]][1]] for e, n in KNOB_EVENTS]),
         _P("**All functions:** " + "; ".join(a_[1] for a_ in KNOB_ACTIONS if a_[0] not in ("none", "custom")) + "."),
         _P("**Custom command:** choose 'Custom command' and type a Thetis CAT command (e.g. `ZZMA1;` = mute on, "
@@ -6721,6 +7385,29 @@ def help_sections():
            "Thetis for you, makes a backup, rebuilds both windows (they keep their place) and offers to "
            "start Thetis again. Double-clicking **Setup_Thetis_Containers.bat** does the same. "
            "**Standard order** puts the layout above back."),
+        _P("**New in 3.0j - the Button look designer and your own top lines.** In the browser panel, "
+           "**Settings > Thetis windows > Controls window** now has these parts, from top to bottom:"),
+        _UL("**The button list.** Drag a button to move it, press x to take it out and + to put it back, or **Add blank space**. "
+            "**Add missing standard buttons** puts back any standard button that is not in your list (HELP, SETTINGS, "
+            "APPLET, FlexKnb) without changing your order. **Standard order** goes back to the standard list.",
+            "**Top lines.** Up to four lines above the buttons. Tick a line to show it. For each line you choose its text, "
+            "size, font, colour and bold. Under each line a box shows the finished text. Untick all four for no top lines. "
+            "Each line is a *largest* size: Thetis shrinks a line that is too long to fit the window width. "
+            "**Reset to the standard lines** puts the normal title and status back in lines 1 and 2.",
+            "**Variables.** Type a **$** name anywhere in a line, for example `$OPR  AMP $FREQ  $RXLVL`, or pick one from "
+            "**Insert...**. The bridge fills in the live value. Capital or small letters both work. A name the bridge does not "
+            "know (or a price such as $5) stays as typed.",
+            "**Button look.** Ready-made looks, font, bold, text size (Auto lets Thetis fit each button; **Same size on every "
+            "button** makes them equal), button colours, border, corner roundness and the window's own colour.",
+            "**Window layout and preview.** Columns (2 to 6), blank lines under the top lines and a picture of the whole "
+            "window as Thetis will draw it (set its width to match your window). Each button name can be changed there too."),
+        _TABLE(["Variable", "Shows"], [["$" + n_, d_] for n_, _v, _dc, _smp, d_ in TOP_TOKENS]),
+        _P("When you are happy, press **Rebuild Thetis windows** (Thetis closed). **Make container file** instead saves "
+           "a Thetis container file you can load in Thetis yourself while the program stays open."),
+        _P("**The extra standard buttons.** **HELP** and **SETTINGS** open this help and the panel. **APPLET** opens the "
+           "Applet window above your other windows (Thetis too); press it again to put the window away. **FlexKnb** opens "
+           "the FlexControl knob page (see the FlexControl section) and is lit when the knob is found; press it again to close "
+           "the page. Both windows close when the bridge closes."),
         _P("The line under the title shows the amp power, mode, fan speed (current and minimum) and fault."),
         _P("**No antenna? line** (red, near the bottom of both windows, blank when all is well): shows "
            "`ANTENNA? RX -119 dBm (40m limit -105)` when the receive level is too low, and "
@@ -7573,6 +8260,13 @@ min-height:2.4rem;padding:.1rem;white-space:nowrap;overflow:hidden}
 .tbtns.legacy button{background:#141414;border-color:#5a5a5a;border-radius:.9rem}
 .tbtns.legacy button.lit{background:#284096;color:#fff;border-color:#284096}
 .tbtns.legacy button:hover{background:#464646}
+.lkprev{margin:.4rem 0;border:1px solid #888}
+.lkprev button{border-style:solid}
+.lkrow label{margin-right:.6rem}
+.lbl{display:grid;grid-template-columns:minmax(10rem,1fr) 8rem 8rem;gap:.25rem .5rem;align-items:center;margin:.3rem 0;max-width:34rem}
+.lbl input{width:100%;box-sizing:border-box;font-weight:700}
+.lbl .small{opacity:.8}
+.lkrow input[type=color]{width:3rem;height:1.8rem;padding:0;vertical-align:middle}
 .editing #thetis{pointer-events:none;opacity:.8}
 /* ---- Settings and layout: sections menu, cards, colour ---- */
 #drawer{padding:0;border:1px solid var(--line);border-radius:.8rem;overflow:hidden;box-shadow:0 8px 28px rgba(8,28,44,.14)}
@@ -7713,16 +8407,82 @@ background:color-mix(in srgb,var(--bg) 70%,var(--card))}
   <span class="small">Limit per band in dBm: a lower receive level shows the warning. Empty = no check on that band. Learn sets the limit to the level measured with NO antenna + 6 dB.</span>
  </div>
  <div class="dh">Controls window <span class="small">(the buttons window in Thetis, Thetis HL2 or SDR-VST3. NereusSDR does not use the Thetis windows: use the Applet window.)</span></div>
- <div class="small">Choose which buttons the window has and in which order. The Thetis look here shows it at once. Arrows move an item, x takes it out, + puts it back. <b>HELP</b>, <b>SETTINGS</b> and <b>APPLET</b> are in the Not shown list. Your own programs and numbers are set up below; add their buttons in a custom container.</div>
- <div class="drow"><label>Title <input type="text" id="d_tbtitle" size="32" maxlength="48" autocomplete="off"></label></div>
+ <div class="small">Choose which buttons the window has and in which order. The Thetis look here shows it at once. Arrows move an item, x takes it out, + puts it back. If <b>HELP</b>, <b>SETTINGS</b>, <b>APPLET</b> or <b>FlexKnb</b> are in the Not shown list, press <b>Add missing standard buttons</b> (your own order is kept). Your own programs and numbers are set up below; add their buttons in a custom container.</div>
  <div id="d_tb" class="tblist" aria-label="Button order"></div>
  <div class="drow" id="d_tbhid"></div>
  <div class="drow">
-  <label>Columns <select id="d_tbcols"><option>3</option><option>4</option><option>5</option><option>6</option></select></label>
-  <label title="Auto: Thetis fits the text to the buttons, so it follows the window size and the number of columns. Small, Normal and Large fix the text size. Press Rebuild Thetis windows to put it into Thetis.">Text size <select id="d_tbtext"><option value="auto">Auto (fits the buttons)</option><option value="small">Small</option><option value="normal">Normal</option><option value="large">Large</option></select></label>
-  <label title="Standard: black buttons that turn blue when on (the look the windows always had). Legacy: near-black rounded buttons with a thin grey border, as in the Container Manager. Press Rebuild Thetis windows to put it into Thetis.">Button style <select id="d_tbstyle"><option value="default">Standard</option><option value="legacy">Legacy</option></select></label>
-  <button id="d_tbgap">Add blank space</button><button id="d_tbdef">Standard order</button>
+  <button id="d_tbgap">Add blank space</button><button id="d_tbadd" title="Put any standard button that is missing from your list (for example HELP, SETTINGS, APPLET, FlexKnb) at the end, and keep your own order">Add missing standard buttons</button><button id="d_tbdef">Standard order</button>
  </div>
+ <div class="dsub">Button look designer <span class="small">(change how the Controls buttons look and watch the preview change at once)</span></div>
+ <div style="display:none" id="d_lkhid">
+ <div class="drow lkrow">
+  <b>Basic:</b><span class="small">used until you change something in the designer:</span>
+  <label title="Auto: Thetis fits the text to the buttons, so it follows the window size and the number of columns. Small, Normal and Large fix the text size. Press Rebuild Thetis windows to put it into Thetis.">Basic text size <select id="d_tbtext"><option value="auto">Auto (fits the buttons)</option><option value="small">Small</option><option value="normal">Normal</option><option value="large">Large</option></select></label>
+  <label title="Standard: black buttons that turn blue when on (the look the windows always had). Legacy: near-black rounded buttons with a thin grey border, as in the Container Manager. Press Rebuild Thetis windows to put it into Thetis.">Basic button style <select id="d_tbstyle"><option value="default">Standard</option><option value="legacy">Legacy</option></select></label>
+ </div>
+  <label>Title line size <select id="d_lktsize"><option>8</option><option>9</option><option>10</option><option>11</option><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option><option>18</option><option>20</option><option>22</option><option>24</option><option>26</option><option>28</option><option>30</option><option>34</option><option>38</option><option>42</option><option>48</option></select></label>
+  <label>Status line size <select id="d_lkssize"><option>8</option><option>9</option><option>10</option><option>11</option><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option><option>18</option><option>20</option><option>22</option><option>24</option><option>26</option><option>28</option><option>30</option><option>34</option><option>38</option><option>42</option><option>48</option></select></label>
+ <div class="small" id="d_lkstate"></div>
+ <div class="drow lkrow">
+  <b>Window content:</b>
+  <label><input type="checkbox" id="d_lkshowtitle"> Show title line</label>
+  <label>Title <input type="text" id="d_tbtitle" size="32" maxlength="48" autocomplete="off"></label>
+ </div>
+ <div class="drow lkrow">
+  <b>Status line:</b>
+  <label><input type="checkbox" id="d_lkshowstat"> Show status line</label>
+  <label title="One line instead of two: the title with the status after it. It then uses the title line size and colour."><input type="checkbox" id="d_lkmerge"> Put the status in the title line</label>
+  <span class="small">The status shows:</span>
+  <label><input type="checkbox" id="d_lksm"> ON OPR</label>
+  <label><input type="checkbox" id="d_lksf"> AMP frequency</label>
+  <label><input type="checkbox" id="d_lksr"> RX level</label>
+ </div>
+  <input type="checkbox" id="d_lnuse" checked>
+ </div>
+ <div class="dsub">Top lines <span class="small">(up to four lines above the buttons, shown in Thetis exactly as you set them here)</span></div>
+ <div class="small">Tick a line to show it. Type your text and put live values anywhere in it with a <b>$</b> name, e.g. <b>$OPR $FREQ $RXLVL</b>, or pick one from <b>Insert</b>. The coloured box under each line shows the result. Each line shrinks to fit the window width in Thetis.</div>
+ <div id="d_lnbox"></div>
+ <div class="drow lkrow"><button id="d_lnfill" type="button" title="Put the standard title and status back in lines 1 and 2">Reset to the standard lines</button></div>
+ <div class="dsub">Button look <span class="small">(font, colours and size of the buttons)</span></div>
+ <div class="drow lkrow">
+  <b>Ready-made looks:</b>
+  <button id="d_lkp_cur" type="button">Current look</button>
+  <button id="d_lkp_bold" type="button">Bold</button>
+  <button id="d_lkp_heavy" type="button">Heavy</button>
+  <button id="d_lkp_light" type="button">Light buttons, black text</button>
+ </div>
+ <div class="drow lkrow">
+  <label>Font <select id="d_lkfont"><option>Verdana</option><option>Arial</option><option>Arial Black</option><option>Arial Narrow</option><option>Segoe UI</option><option>Segoe UI Semibold</option><option>Segoe UI Black</option><option>Tahoma</option><option>Trebuchet MS</option><option>Franklin Gothic Medium</option><option>Impact</option><option>Calibri</option><option>Lucida Console</option><option>Consolas</option></select></label>
+  <label><input type="checkbox" id="d_lkbold"> Bold</label>
+  <label>Text size <select id="d_lksize"><option value="0">Auto (fits the button)</option><option>8</option><option>10</option><option>11</option><option>12</option><option>13</option><option>14</option><option>15</option><option>16</option><option>18</option><option>20</option><option>22</option><option>24</option><option>26</option><option>28</option><option>30</option><option>34</option><option>38</option><option>42</option><option>48</option></select></label>
+  <label title="Only used when Text size is Auto"><input type="checkbox" id="d_lkuni"> Same size on every button (Auto)</label>
+  <label><input type="checkbox" id="d_lkshort"> Shorter names (SETUP, FAULT, CLR FLT, TAKE)</label>
+ </div>
+ <div class="drow lkrow">
+  <label>Button on <input type="color" id="d_lkon"></label>
+  <label>Button off <input type="color" id="d_lkoff"></label>
+  <label>Border <input type="color" id="d_lkborder"></label>
+  <label>Text <input type="color" id="d_lktext"></label>
+  <label>Border thickness <select id="d_lkbw"><option value="0">None</option><option value="2">Thin</option><option value="3">Normal</option><option value="5">Thick</option><option value="8">Very thick</option></select></label>
+  <label>Corners <select id="d_lkrad"><option value="0">Square</option><option value="15">Slightly round</option><option value="30">Round</option><option value="45">Very round</option></select></label>
+ </div>
+ <div class="dsub">Window layout and preview <span class="small">(this is the Controls window as Thetis will draw it)</span></div>
+ <div class="drow lkrow">
+  <label title="How many buttons side by side">Columns <select id="d_tbcols"><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></label>
+  <label>Blank lines under the top lines <select id="d_lktgap"><option value="0">None</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select></label>
+  <label><input type="checkbox" id="d_lkbackon"> Own window color <input type="color" id="d_lkback" value="#484848"></label>
+ </div>
+ <div class="drow lkrow">
+  <label>Preview width <input type="range" id="d_lkw" min="150" max="420" step="10" value="308"> <span id="d_lkwv">308</span> px</label>
+  <span class="small">This is the whole Controls window as Thetis will draw it. A new window is 308 px wide. Yours may be narrower: set the width to match.</span>
+ </div>
+ <div id="d_lkprev" class="lkprev" aria-label="Preview of the Controls buttons"></div>
+ <div class="small"><b>Drag a button</b> in the preview to a new place. Drop it on a dashed blank space to swap with it. Use <b>Add blank space</b> above to make more room for lining things up. Buttons in the Not shown list are put back with the + there.</div>
+ <div class="dsub">Button names <span class="small">(change the text on a button; leave a box empty to keep the standard name)</span></div>
+ <div class="small">Each button has a box for its name when it is lit (on) and when it is dark (off). Names are up to 12 letters and numbers. They show in the preview at once. Press <b>Rebuild Thetis windows</b> to put them into Thetis.</div>
+ <div id="d_lbl" class="lbl"></div>
+ <div class="drow"><button id="d_lbreset" type="button">Standard names</button></div>
+ <div class="small">The preview is close, but Thetis draws the text itself, so check it in Thetis. Thetis has ONE text colour for all the buttons, so with light buttons use dark text. Text size Auto grows and shrinks with the window when you drag its corners in Thetis; a fixed size does not. Changes are saved as you make them. Press <b>Rebuild Thetis windows</b> (Thetis closed) to put the look into Thetis.</div>
  <div class="dsub">Your programs <span class="small">(start your own programs from a button)</span></div>
  <div class="small">Fill a slot with a label (it is the button text), the program to start and, if it needs them, arguments. Use a slot as a button by adding it to a container in <b>Custom containers</b>. A button can only start the program in its slot: nothing can start another program. These slots can only be changed on the bridge computer itself.</div>
  <div id="u_prog"></div>
@@ -7733,6 +8493,7 @@ background:color-mix(in srgb,var(--bg) 70%,var(--card))}
  <div class="drow" id="u_num_row"><span id="u_num_msg" class="small"></span></div>
  <div class="drow">
   <button id="d_tbbuild" class="act" title="Opens the setup on the bridge computer">Rebuild Thetis windows</button>
+  <button id="d_tbdat" class="act" title="Makes a container file for the program that is running (Thetis, Thetis HL2 or SDR-VST3). It stays open: you load the file in its Container Manager.">Make container file (program stays open)</button>
   <span class="small">Puts the windows into Thetis as shown here. The setup window opens on the bridge computer, offers to close Thetis (the normal way - it saves its settings), makes a backup, rebuilds both windows in the same place and offers to start Thetis again.</span>
  </div>
  <div class="dh">Telemetry window <span class="small">(the readings window in Thetis)</span></div>
@@ -8100,6 +8861,7 @@ const TBTN={   // id: [lit label, dark label, lit?, action when lit, action when
  lpmode:['LP MODE','LP MODE',null,'lp_mode','lp_mode','lp','LP-100A mode','LP MODE'],
  fandn:['FAN -','FAN -',null,'fan_down','fan_down','','Lower the minimum fan speed','FAN -'],
  fanup:['FAN +','FAN +',null,'fan_up','fan_up','','Raise the minimum fan speed','FAN +'],
+ flexknb:['FlexKnb','FlexKnb',m=>m.knob_connected==1,'open_knob','open_knob','','Opens the FlexControl knob info and setup. Lit when the knob is found','FlexKnb (knob info and setup)'],
  open_help:['HELP','HELP',null,'open_help','open_help','','Opens the bridge Help (in the browser you are using)','HELP (opens the help)'],
  open_panel:['SETTINGS','SETTINGS',null,'open_panel','open_panel','','Opens the bridge panel and its Settings page','SETTINGS (opens the panel)'],
  open_applet:['APPLET','APPLET',null,'applet_window','applet_window','','Opens the Applet window','APPLET (opens the Applet)'],
@@ -8107,7 +8869,7 @@ const TBTN={   // id: [lit label, dark label, lit?, action when lit, action when
  idnow:['ID NOW','ID NOW',null,'autoid_now','autoid_now','','Plays your recorded station ID through the radio right now (Thetis / SDR-VST3 recorder slot)','ID NOW (send the ID)'],
  idauto:['AUTO ID','AUTO ID',m=>m.id_enabled==1,'autoid_off','autoid_on','','Switches the timed Auto ID on / off (lit = on)','AUTO ID on / off'],
  gap:['','',null,null,null,'','','(blank space)']};
-const TB_STD=['title','opr','atu','ant','amp','tune','atutune','sot','dummy','key','fault','lpalarm','lpmode','fandn','fanup','open_help','open_panel'];
+const TB_STD=['title','opr','atu','ant','amp','tune','atutune','sot','dummy','key','fault','lpalarm','lpmode','fandn','fanup','flexknb','open_help','open_panel','open_applet'];
 const TH={};
 (function buildThetis(){
  const host=$('thetis');
@@ -8134,6 +8896,7 @@ function buildThetisButtons(tb){
   b.textContent=d[1];b.title=d[6];
   if(id==='gap'){b.disabled=true;b.setAttribute('aria-hidden','true');}
   else b.addEventListener('click',()=>{if(!S||document.body.classList.contains('stale'))return;
+   if(id==='flexknb'){window.open('/knob'+location.search,'_blank');return;}
    if(id==='open_help'){window.open('/help'+location.search,'_blank');return;}   /* opens in THIS browser, so it also works from another computer */
    if(id==='open_applet'){window.open('/applet'+location.search,'_blank');return;}
    if(id==='open_panel'||id==='open_take'){setEditing(true);return;}
@@ -8515,7 +9278,7 @@ $('d_pwdel').addEventListener('click',()=>{if(confirm('Remove the panel password
 function tbSmall(txt,label,fn){const b=document.createElement('button');b.type='button';b.textContent=txt;
  b.setAttribute('aria-label',label);b.title=label;b.addEventListener('click',fn);return b;}
 const EDIT={
- tb:{key:'',state:'thetis_buttons',std:TB_STD.concat(['open_applet','open_take','idnow','idauto']),act:'thetis_buttons',name:id=>TBTN[id]&&TBTN[id][7],needs:id=>TBTN[id]&&TBTN[id][5],
+ tb:{key:'',state:'thetis_buttons',std:TB_STD.concat(['open_take','idnow','idauto']),act:'thetis_buttons',name:id=>TBTN[id]&&TBTN[id][7],needs:id=>TBTN[id]&&TBTN[id][5],
   tip:id=>TBTN[id]&&TBTN[id][6],box:'d_tb',hid:'d_tbhid',title:'d_tbtitle',defTitle:'KPA1500 {ver} Controls',cols:true},
  kw:{key:'',state:'thetis_knobwin',std:KW_STD,act:'thetis_knobwin',name:id=>KWITEM[id]&&KWITEM[id][0],needs:id=>'',
   tip:id=>'',box:'d_kw',hid:'d_kwhid',title:'d_kwtitle',defTitle:'FlexControl Knob {ver}',cols:false},
@@ -8559,15 +9322,184 @@ function syncTb(s){
  if(document.activeElement!==$('d_tbcols'))$('d_tbcols').value=String(tb.columns);
  if(document.activeElement!==$('d_tbstyle'))$('d_tbstyle').value=tb.style||'legacy';
  if(document.activeElement!==$('d_tbtext'))$('d_tbtext').value=tb.text||'auto';
+ if(document.activeElement!==$('d_lkshowtitle'))$('d_lkshowtitle').checked=((tb.order||['title']).indexOf('title')>=0);
+ lkSync(s);
+ $('d_tbdat').disabled=!s.is_windows||!!s.thetis_remote;
  $('d_tbbuild').disabled=!s.is_windows||!!s.thetis_remote;$('d_tbbuild').title=s.thetis_remote?'Thetis is on another computer: run the setup there (see the Help)':(s.is_windows?'Opens the setup on the bridge computer':'Only when the bridge runs on Windows');
 }
 $('d_tbcols').addEventListener('change',e=>{const o=edCur(EDIT.tb);o.columns=+e.target.value;edSave(EDIT.tb,o);});
 $('d_tbstyle').addEventListener('change',e=>{const o=edCur(EDIT.tb);o.style=e.target.value;edSave(EDIT.tb,o);});
 $('d_tbtext').addEventListener('change',e=>{const o=edCur(EDIT.tb);o.text=e.target.value;edSave(EDIT.tb,o);});
 $('d_tbgap').addEventListener('click',()=>{const o=edCur(EDIT.tb);o.order.push('gap');edSave(EDIT.tb,o);});
+$('d_tbadd').addEventListener('click',()=>{const o=edCur(EDIT.tb);const miss=TB_STD.filter(x=>x!=='title'&&o.order.indexOf(x)<0);if(!miss.length){alert('Nothing is missing: all the standard buttons are already in your list.');return;}miss.forEach(x=>o.order.push(x));edSave(EDIT.tb,o);});
 $('d_tbdef').addEventListener('click',()=>{if(confirm('Put the Controls buttons back in the standard order?'))send('thetis_buttons_default');});
+/* ---- Button look designer ---- */
+const LK_SHORT={'SETTINGS':'SETUP','NO FAULT':'FAULT','CLR FAULT':'CLR FLT','TAKE CTRL':'TAKE'};
+const LK_LIT=['opr','atu','ant','amp','sot','key','flexknb'];
+const LK_PRE={
+ bold:{look:{font:'Arial',bold:true,size:0,on:'#1e5ae6',off:'#0f0f0f',border:'#dcdcdc',text:'#ffffff',bw:3,radius:45,short:true}},
+ heavy:{look:{font:'Arial Black',bold:false,size:0,on:'#1450eb',off:'#0a0a0a',border:'#ffffff',bw:5,text:'#ffffff',radius:30,short:true}},
+ light:{look:{font:'Arial',bold:true,size:0,on:'#ffd700',off:'#e6e6e6',border:'#000000',bw:5,text:'#000000',radius:30,short:true}}};
+let LK=null,LKon=false,LKt=0,LB={},LBt=0;
+function lkFromStyle(tb){   /* the look the current style and text size give, as designer values */
+ const sz={auto:0,small:9,normal:12,large:15}[tb.text||'auto']||0;
+ return (tb.style==='default')?{font:'Verdana',bold:false,size:sz,on:'#6e9be0',off:'#000000',border:'#8c8c8c',text:'#ffffff',bw:3,radius:30,short:false}
+  :{font:'Verdana',bold:false,size:sz,on:'#284096',off:'#141414',border:'#5a5a5a',text:'#ffffff',bw:3,radius:45,short:false};
+}
+function lkRead(){const o={font:$('d_lkfont').value,bold:$('d_lkbold').checked,size:+$('d_lksize').value,on:$('d_lkon').value,off:$('d_lkoff').value,
+ border:$('d_lkborder').value,text:$('d_lktext').value,bw:+$('d_lkbw').value,radius:+$('d_lkrad').value,short:$('d_lkshort').checked,
+ tsize:+$('d_lktsize').value,ssize:+$('d_lkssize').value,tgap:+$('d_lktgap').value};if($('d_lkuni').checked&&!o.size)o.uniform=true;if(!$('d_lkshowstat').checked)o.nostatus=true;if($('d_lkmerge').checked)o.merge=true;
+ o.spart=($('d_lksm').checked?'m':'')+($('d_lksf').checked?'f':'')+($('d_lksr').checked?'r':'');if(o.spart==='mfr')delete o.spart;if($('d_lkbackon').checked)o.back=$('d_lkback').value;return o;}
+function lkFill(l){$('d_lkfont').value=l.font;$('d_lkbold').checked=!!l.bold;$('d_lksize').value=String(l.size||0);$('d_lkon').value=l.on;$('d_lkoff').value=l.off;
+ $('d_lkborder').value=l.border;$('d_lktext').value=l.text;$('d_lkbw').value=String(l.bw);$('d_lkrad').value=String(l.radius);$('d_lkshort').checked=!!l.short;
+ $('d_lktsize').value=String(l.tsize||12);$('d_lkssize').value=String(l.ssize||12);$('d_lktgap').value=String(l.tgap||0);$('d_lkuni').checked=!!l.uniform;$('d_lkshowstat').checked=!l.nostatus;$('d_lkmerge').checked=!!l.merge;
+ const sp=(l.spart==null?'mfr':l.spart);$('d_lksm').checked=sp.indexOf('m')>=0;$('d_lksf').checked=sp.indexOf('f')>=0;$('d_lksr').checked=sp.indexOf('r')>=0;$('d_lkbackon').checked=!!l.back;if(l.back)$('d_lkback').value=l.back;}
+function lkRender(){
+ const tb=(S&&S.thetis_buttons)||{order:TB_STD,columns:4},l=LK||lkFromStyle(tb),box=$('d_lkprev');if(!box)return;
+ const W=+$('d_lkw').value,cols=+$('d_tbcols').value||tb.columns||4;$('d_lkwv').textContent=W;
+ const ids=tb.order.filter(id=>id!=='title'),hasTitle=tb.order.indexOf('title')>=0,sc=W/308;
+ const gapx=W*0.0495*(l.tgap||0),trow=sz=>W*0.0495*Math.max(1,Math.ceil(sz/12));
+ const fam='font-family:"'+l.font+'",Arial,sans-serif;';
+ box.style.width=W+'px';box.style.boxSizing='border-box';box.style.padding=Math.round(W*0.004)+'px';box.style.display='block';
+ box.style.background=l.back||(tb.style==='default'?'#000000':'#484848');
+ while(box.firstChild)box.removeChild(box.firstChild);
+ const line=(txt,col,sz,fnt,bld)=>{const d=document.createElement('div'),sp=document.createElement('span');sp.textContent=txt;d.appendChild(sp);const fm=fnt||l.font;
+  d.style.cssText='height:'+trow(sz).toFixed(1)+'px;line-height:'+(W*0.0495).toFixed(1)+'px;color:'+col+';font-family:"'+fm+'",Arial,sans-serif;font-weight:'+(bld===false?400:(/Black$/.test(fm)?900:700))+';white-space:nowrap;overflow:hidden;pointer-events:none';
+  d.style.fontSize=(sz*1.333*sc*0.8).toFixed(1)+'px';box.appendChild(d);
+  /* Thetis shrinks a text line until it fits the window width, so the size is only a maximum */
+  const avail=W-2*Math.round(W*0.004)-2,have=sp.getBoundingClientRect().width;
+  if(have>avail)d.style.fontSize=(sz*1.333*sc*0.8*avail/have).toFixed(1)+'px';};
+ const spp=(l.spart==null?'mfr':l.spart),pieces=[['m','ON OPR'],['f','AMP 7.178 MHz'],['r','RX -80 dBm']].filter(p=>spp.indexOf(p[0])>=0).map(p=>p[1]).join('  ');
+ const showStat=!l.nostatus&&pieces!=='';
+ const ownOn=(LN&&LN.use)?(LN.items||[]).filter(x=>x.on&&x.text):[];
+ if(LN&&LN.use)ownOn.forEach(x=>line(lnSample(x.text),x.color||'#ffffff',x.size||12,x.font,x.bold));
+ else{
+ if(hasTitle){let t='KPA1500 Controls';try{t=verTitle(tb.title||'KPA1500 {ver} Controls',(S&&S.mm)||{});}catch(x){}line((l.merge&&showStat)?t+'  '+pieces:t,'#ffff80',l.tsize||12);}
+ if(showStat&&!(l.merge&&hasTitle))line(pieces,'#00ff00',l.ssize||12);
+ }
+ if(gapx>0){const sp=document.createElement('div');sp.style.cssText='height:'+gapx.toFixed(1)+'px';box.appendChild(sp);}   /* blank lines under the status line */
+ const g=document.createElement('div');g.style.cssText='display:grid;gap:3px;grid-template-columns:repeat('+cols+',1fr);margin-top:2px';box.appendChild(g);
+ const gw=(W-8-3*(cols-1))/cols,rowh=Math.max(14,Math.round(W*0.48/Math.max(cols,4)-3));
+ const labs=ids.map(id=>{const d=TBTN[id];if(!d)return '';const lit=LK_LIT.indexOf(id)>=0;let t=lit?d[0]:d[1];if(l.short&&LK_SHORT[t])t=LK_SHORT[t];
+  const m=LB[id];if(m){const on=m.on||m.off||'',off=m.off||m.on||'';if(lit?on:off)t=lit?on:off;}return t;});
+ const mxl=Math.max(2,...labs.map(t=>t.length));
+ const lsz=l.size||(l.uniform?48:0);
+ const pxf=t=>lsz?Math.min(lsz*1.333*sc*0.6,gw*0.53/(mxl*0.62)):Math.min(rowh*0.64,gw*0.78/(Math.max(2,t.length)*0.62));  /* Auto: Thetis fits each button's own text to its box */
+ ids.forEach((id,i)=>{const b=document.createElement('button');b.type='button';b.tabIndex=-1;b.textContent=labs[i];
+  const lit=LK_LIT.indexOf(id)>=0;
+  b.style.cssText+=';padding:0;min-height:0;line-height:1;height:'+rowh+'px;background:'+(lit?l.on:l.off)+';color:'+l.text+';border:'+(l.bw?Math.max(1,l.bw*0.6):0)+'px solid '+l.border+
+   ';border-radius:'+Math.round(rowh*l.radius/100)+'px;'+fam+'font-weight:'+(/Black$/.test(l.font)?900:(l.font==='Segoe UI Semibold'?(l.bold?700:600):(l.bold?700:400)))+
+   ';font-size:'+pxf(labs[i]).toFixed(1)+'px;white-space:nowrap;overflow:hidden;cursor:grab';
+  if(id==='gap'){b.style.background='transparent';b.style.border='1px dashed rgba(255,255,255,.45)';b.title='Blank space: drop a button here to swap places';}
+  else b.title='Drag to a new place';
+  b.draggable=true;b.tabIndex=0;b.dataset.i=i;
+  b.addEventListener('dragstart',e=>{LKdrag=i;try{e.dataTransfer.setData('text/plain',String(i));e.dataTransfer.effectAllowed='move';}catch(x){}});
+  b.addEventListener('dragover',e=>{if(LKdrag<0)return;e.preventDefault();b.style.outline='3px solid #ffd700';});
+  b.addEventListener('dragleave',()=>{b.style.outline='';});
+  b.addEventListener('drop',e=>{e.preventDefault();b.style.outline='';const f=LKdrag;LKdrag=-1;if(f>=0&&f!==i)lkMove(f,i);});
+  b.addEventListener('dragend',()=>{LKdrag=-1;lkRender();});
+  g.appendChild(b);});
+ $('d_lkstate').textContent=LKon?'The designer is ON: this look is used for the Controls window instead of the Basic text size and button style.'
+  :'The designer is OFF: the Controls window uses the Basic text size and button style below. Change anything below, or pick a ready-made look, to turn it on.';
+}
+
+let LKdrag=-1;
+function lkMove(from,to){   /* drag a preview button to a new place: moves it there; dropping on a blank space swaps with it */
+ const o=edCur(EDIT.tb),slots=[];o.order.forEach((id,i)=>{if(id!=='title')slots.push(i);});
+ const items=slots.map(i=>o.order[i]);if(from<0||to<0||from>=items.length||to>=items.length)return;
+ const it=items[from];
+ if(items[to]==='gap'&&it!=='gap'){items[to]=it;items[from]='gap';}else{items.splice(from,1);items.splice(to,0,it);}
+ slots.forEach((pos,k)=>{o.order[pos]=items[k];});
+ if(S&&S.thetis_buttons)S.thetis_buttons.order=o.order.slice();
+ lkRender();edSave(EDIT.tb,o);
+}
+
+function lbBuild(){
+ const box=$('d_lbl');if(!box)return;const tb=(S&&S.thetis_buttons)||{order:TB_STD};
+ if(box.contains(document.activeElement))return;
+ const ids=tb.order.filter(id=>id!=='gap'&&id!=='title'&&TBTN[id]);
+ const key=JSON.stringify([ids,LB]);if(box.dataset.k===key)return;box.dataset.k=key;
+ while(box.firstChild)box.removeChild(box.firstChild);
+ const h=(t)=>{const e=document.createElement('div');e.className='small';e.textContent=t;return e;};
+ box.appendChild(h('Button'));box.appendChild(h('Name when lit'));box.appendChild(h('Name when dark'));
+ ids.forEach(id=>{const d=TBTN[id],m=LB[id]||{};
+  const nm=document.createElement('div');nm.textContent=d[7];box.appendChild(nm);
+  const mk=(w,ph,val)=>{const i=document.createElement('input');i.type='text';i.maxLength=12;i.autocomplete='off';i.id='lb_'+id+'_'+w;i.placeholder=ph;i.value=val||'';
+   i.addEventListener('input',()=>lbChanged(id,w,i.value));return i;};
+  if(d[0]===d[1]){const i=mk('on',d[0],m.on||m.off);box.appendChild(i);box.appendChild(h('(same name)'));}
+  else{box.appendChild(mk('on',d[0],m.on));box.appendChild(mk('off',d[1],m.off));}});
+}
+function lbChanged(id,w,v){
+ lkHold=Date.now();const d=TBTN[id];v=v.replace(/[^\x20-\x7e]|[%|<>&"]/g,'').slice(0,12);
+ const m=Object.assign({},LB[id]||{});
+ if(d[0]===d[1]){if(v.trim()){m.on=v.trim();m.off=v.trim();}else{delete m.on;delete m.off;}}
+ else{if(v.trim())m[w]=v.trim();else delete m[w];}
+ if(m.on||m.off)LB[id]=m;else delete LB[id];
+ lkRender();clearTimeout(LBt);LBt=setTimeout(()=>send('thetis_buttons',{labels:LB}),500);
+}
+$('d_lbreset').addEventListener('click',()=>{lkHold=Date.now();LB={};const b=$('d_lbl');b.dataset.k='';lkRender();lbBuild();clearTimeout(LBt);send('thetis_buttons',{labels:{}});});
+function lkSave(){clearTimeout(LKt);LKt=setTimeout(()=>send('thetis_buttons',{look:LKon?LK:{}}),400);}
+function lkChanged(){lkHold=Date.now();LK=lkRead();LKon=true;lkRender();lkSave();}
+['d_lkfont','d_lkbold','d_lksize','d_lkshort','d_lkon','d_lkoff','d_lkborder','d_lktext','d_lkbw','d_lkrad','d_lktsize','d_lkssize','d_lktgap','d_lkuni','d_lkshowstat','d_lkmerge','d_lksm','d_lksf','d_lksr','d_lkback','d_lkbackon'].forEach(i=>{$(i).addEventListener('input',lkChanged);$(i).addEventListener('change',lkChanged);});
+$('d_lkw').addEventListener('input',lkRender);
+$('d_tbcols').addEventListener('change',()=>{lkRender();});
+Object.keys(LK_PRE).forEach(k=>$('d_lkp_'+k).addEventListener('click',()=>{lkHold=Date.now();const p=LK_PRE[k],cur=lkRead();LK=Object.assign({},p.look,{tsize:cur.tsize,ssize:cur.ssize,tgap:cur.tgap,uniform:cur.uniform,nostatus:cur.nostatus,merge:cur.merge,spart:cur.spart});if(cur.back)LK.back=cur.back;LKon=true;lkFill(LK);
+ lkRender();clearTimeout(LKt);send('thetis_buttons',{look:LK});}));
+$('d_lkp_cur').addEventListener('click',()=>{lkHold=Date.now();LK=null;LKon=false;lkFill(lkFromStyle((S&&S.thetis_buttons)||{}));lkRender();clearTimeout(LKt);send('thetis_buttons',{look:{}});});
+function lkSync(s){
+ const tb=s.thetis_buttons||{};
+ if(document.querySelector('#d_lkprev')&&!(document.activeElement&&/^d_lk/.test(document.activeElement.id||''))&&!LKt_pending()){
+  LKon=!!tb.look;LK=tb.look?Object.assign({},tb.look):null;lkFill(LK||lkFromStyle(tb));}
+ if(!(document.activeElement&&/^lb_/.test(document.activeElement.id||''))&&Date.now()-lkHold>=2500)LB=JSON.parse(JSON.stringify(tb.labels||{}));
+ lkRender();lbBuild();lnSync(s);
+}
+let LN={use:true,items:[]},LNt=0,lkHold=0,lnMig=false;
+const TOPTOK=/*TOPTOK*/[];
+const LN_DEF=[{on:true,text:'$TITLE',size:12,font:'Verdana',color:'#ffff80',bold:true},{on:true,text:'$STATE $OPR  AMP $FREQ  $RXLVL',size:12,font:'Verdana',color:'#00ff00',bold:true},
+ {on:false,text:'',size:12,font:'Verdana',color:'#ffffff',bold:true},{on:false,text:'',size:12,font:'Verdana',color:'#ffffff',bold:true}];
+function lnSample(t){return String(t||'').replace(/\$([A-Za-z0-9]+)/g,(m,w)=>{const u=w.toUpperCase();for(let n=u.length;n>0;n--){const k=TOPTOK.find(x=>x[0]===u.slice(0,n));if(k){let v=k[1];if(k[0]==='TITLE'){try{v=verTitle(((S&&S.thetis_buttons)||{}).title||'KPA1500 {ver} Controls',(S&&S.mm)||{});}catch(x){}}return v+w.slice(n);}}return m;});}
+function lnItems(){while(LN.items.length<4)LN.items.push(Object.assign({},LN_DEF[LN.items.length]));return LN.items;}
+function lnClassic(tb){const lk=tb.look||{},sp=lk.spart||'mfr',parts=[];
+ if(sp.indexOf('m')>=0)parts.push('$STATE $OPR');if(sp.indexOf('f')>=0)parts.push('AMP $FREQ');if(sp.indexOf('r')>=0)parts.push('$RXLVL');
+ const st=parts.join('  '),showT=!tb.order||tb.order.indexOf('title')>=0,it=LN_DEF.map(x=>Object.assign({},x,{font:lk.font||'Verdana'}));
+ it[0].size=lk.tsize||12;it[1].size=lk.ssize||12;it[0].on=showT;
+ if(lk.merge){it[0].on=true;it[0].text='$TITLE'+(st?'  '+st:'');it[1].on=false;}else{it[1].text=st;it[1].on=!lk.nostatus&&!!st;}
+ return {use:true,items:it};}
+function lnRes(i){const e=$('d_lnres'+i);if(!e)return;const a=lnItems()[i];e.textContent=a.on?(lnSample(a.text)||' '):'(line off)';e.style.color=a.on?a.color:'#888';e.style.fontFamily='"'+(a.font||'Verdana')+'",Arial,sans-serif';e.style.fontWeight=a.bold===false?'400':'700';e.style.fontSize=Math.max(11,Math.min(22,a.size||12))+'px';}
+function lnBuild(){
+ const box=$('d_lnbox');if(!box||(document.activeElement&&/^d_ln(txt|sz|col)/.test(document.activeElement.id||'')))return;
+ while(box.firstChild)box.removeChild(box.firstChild);
+ const fonts=Array.from($('d_lkfont').options).map(o=>o.value);
+ lnItems().forEach((it,i)=>{const r=document.createElement('div');r.className='drow lkrow';
+  const cb=document.createElement('input');cb.type='checkbox';cb.id='d_lnon'+i;cb.checked=!!it.on;
+  const l1=document.createElement('label');l1.appendChild(cb);l1.appendChild(document.createTextNode(' Line '+(i+1)));r.appendChild(l1);
+  const tx=document.createElement('input');tx.type='text';tx.id='d_lntxt'+i;tx.size=30;tx.maxLength=80;tx.value=it.text||'';tx.autocomplete='off';r.appendChild(tx);
+  const ins=document.createElement('select');ins.id='d_lnins'+i;ins.title='Put a live value into this line';
+  const o0=document.createElement('option');o0.value='';o0.textContent='Insert...';ins.appendChild(o0);
+  TOPTOK.forEach(k=>{const o=document.createElement('option');o.value=k[0];o.textContent='$'+k[0]+'  '+k[3];ins.appendChild(o);});r.appendChild(ins);
+  const sz=document.createElement('input');sz.type='number';sz.min=6;sz.max=48;sz.id='d_lnsz'+i;sz.value=it.size||12;sz.style.width='4em';sz.title='Size (a maximum: Thetis shrinks a line that is too long)';r.appendChild(sz);
+  const fs=document.createElement('select');fs.id='d_lnfont'+i;fonts.forEach(f=>{const o=document.createElement('option');o.textContent=f;fs.appendChild(o);});fs.value=it.font||'Verdana';r.appendChild(fs);
+  const co=document.createElement('input');co.type='color';co.id='d_lncol'+i;co.value=it.color||'#ffffff';r.appendChild(co);
+  const bb=document.createElement('input');bb.type='checkbox';bb.id='d_lnb'+i;bb.checked=it.bold!==false;const l2=document.createElement('label');l2.appendChild(bb);l2.appendChild(document.createTextNode(' Bold'));r.appendChild(l2);
+  box.appendChild(r);
+  const rs=document.createElement('div');rs.id='d_lnres'+i;rs.style.cssText='background:#222;border-radius:4px;padding:3px 8px;margin:0 0 6px 4.5em;min-height:1.3em;white-space:nowrap;overflow:hidden';box.appendChild(rs);lnRes(i);
+  const chg=()=>{lkHold=Date.now();const a=lnItems()[i];a.on=cb.checked;a.text=tx.value;a.size=Math.max(6,Math.min(48,+sz.value||12));a.font=fs.value;a.color=co.value;a.bold=bb.checked;LN.use=true;lnRes(i);lnSave();lkRender();};
+  [cb,tx,sz,fs,co,bb].forEach(e=>{e.addEventListener('input',chg);e.addEventListener('change',chg);});
+  ins.addEventListener('change',()=>{if(!ins.value)return;const p=tx.selectionStart==null?tx.value.length:tx.selectionStart;tx.value=(tx.value.slice(0,p)+'$'+ins.value+tx.value.slice(p)).slice(0,80);ins.value='';chg();});
+ });
+}
+function lnSave(){clearTimeout(LNt);LNt=setTimeout(()=>send('thetis_buttons',{lines:{use:LN.use,items:lnItems()}}),400);}
+function lnSync(s){
+ const tb=s.thetis_buttons||{};if(Date.now()-lkHold<2500||(document.activeElement&&/^d_ln/.test(document.activeElement.id||'')))return;
+ if(tb.lines&&tb.lines.items){LN=JSON.parse(JSON.stringify(tb.lines));LN.use=true;lnMig=true;}
+ else if(!lnMig){LN=lnClassic(tb);lnMig=true;lnSave();}
+ lnBuild();
+}
+$('d_lnfill').addEventListener('click',()=>{lkHold=Date.now();LN={use:true,items:LN_DEF.map(x=>Object.assign({},x))};lnBuild();lnSave();lkRender();});
+function LKt_pending(){return Date.now()-lkHold<2500;}
 $('d_tmgap').addEventListener('click',()=>{const o=edCur(EDIT.tm);o.order.push('gap');edSave(EDIT.tm,o);});
 $('d_tmdef').addEventListener('click',()=>{if(confirm('Put the Telemetry window back in the standard order?'))send('thetis_meters_default');});
+$('d_lkshowtitle').addEventListener('change',e=>{const o=edCur(EDIT.tb);o.order=o.order.filter(x=>x!=='title');if(e.target.checked)o.order.unshift('title');edSave(EDIT.tb,o);});
 $('d_tbtitle').addEventListener('change',e=>{const o=edCur(EDIT.tb);o.title=e.target.value.trim();edSave(EDIT.tb,o);});
 $('d_kwtitle').addEventListener('change',e=>{const o=edCur(EDIT.kw);o.title=e.target.value.trim();edSave(EDIT.kw,o);});
 $('d_kwgap').addEventListener('click',()=>{const o=edCur(EDIT.kw);o.order.push('gap');edSave(EDIT.kw,o);});
@@ -8575,6 +9507,7 @@ $('d_kwdef').addEventListener('click',()=>{if(confirm('Put the Knob window back 
 $('d_kwon').addEventListener('change',e=>send('thetis_knobwin',{enabled:e.target.checked}));
 $('d_mwon').addEventListener('change',e=>send('thetis_meterswin',{enabled:e.target.checked}));
 $('d_tmtitle').addEventListener('change',e=>{const o=edCur(EDIT.tm);o.title=e.target.value.trim();edSave(EDIT.tm,o);});
+$('d_tbdat').addEventListener('click',()=>{if(confirm('Make the Controls container file now?\n\nA window opens and makes it for whichever program is running (Thetis, Thetis HL2 or SDR-VST3). The program stays open and nothing in it is changed. When the window says Done, load the file in the program\'s Container Manager.\n\nThe first time you need one container saved from that program as Sample Container.dat in the bridge folder; the window tells you how.'))send('thetis_make_dat');});
 $('d_tbbuild').addEventListener('click',()=>{if(confirm('Open the Thetis setup now? It rebuilds the KPA1500 windows with this button order.\n\nThe setup window asks WHICH program to rebuild them in (Thetis, Thetis HL2 or SDR-VST3, whichever are installed), offers to close it for you and to start it again afterwards. A backup is made first.'))send('thetis_rebuild');});
 $('d_ampfind').addEventListener('click',ampFind);
 $('d_ampuse').addEventListener('click',()=>send('amp_ip',{ip:$('d_ampip').value.trim()}));
@@ -8711,7 +9644,7 @@ const mk=(t,c,h)=>{const e=document.createElement(t);if(c)e.className=c;if(h!==u
 const Q=location.search;
 async function api(a,p){const r=await fetch('/api/cmd'+Q,{method:'POST',headers:{'Content-Type':'application/json','X-KPA':'1'},body:JSON.stringify({action:a,params:p||{}})});return r.json();}
 async function state(){const r=await fetch('/api/state'+Q,{cache:'no-store'});return r.json();}
-const BUILTIN=[['opr','OPERATE / STANDBY'],['atu','ATU IN / BYP'],['ant','ANT 1 / 2'],['amp','AMP ON / OFF'],['tune','TUNE (radio)'],['atutune','ATU TUNE'],['sot','SoT'],['key','KEY soft / hw'],['dummy','DUMMY OK'],['fault','FAULT clear'],['lpalarm','LP ALARM (LP)'],['lpmode','LP MODE (LP)'],['fandn','FAN -'],['fanup','FAN +'],['idnow','ID NOW (send the ID)'],['idauto','AUTO ID on / off']];
+const BUILTIN=[['opr','OPERATE / STANDBY'],['atu','ATU IN / BYP'],['ant','ANT 1 / 2'],['amp','AMP ON / OFF'],['tune','TUNE (radio)'],['atutune','ATU TUNE'],['sot','SoT'],['key','KEY soft / hw'],['dummy','DUMMY OK'],['fault','FAULT clear'],['lpalarm','LP ALARM (LP)'],['lpmode','LP MODE (LP)'],['fandn','FAN -'],['fanup','FAN +'],['flexknb','FlexKnb (knob info, lit when found)'],['idnow','ID NOW (send the ID)'],['idauto','AUTO ID on / off']];
 const TMN={status:'Status line',freq:'AMP frequency + RX level line',fwd:'Forward power bar',swr:'SWR bar',drive:'Drive bar',refl:'Refl / gain / drive-from line',pa:'PA temp / volts / amps / fan line',fault:'Fault / Stby-on-Tune line',lpp:'LP-100A power bar',lps:'LP-100A SWR bar',lptext:'LP-100A R / X / Z / RL line'};
 const OPEN=[['open_help','HELP (opens the help)'],['open_panel','SETTINGS (opens this page)'],['open_applet','APPLET (opens the Applet)'],['open_take','TAKE CONTROL (Thetis button, press twice)']];
 let ST=null;
@@ -8900,6 +9833,7 @@ document.addEventListener('click',e=>{const b=e.target.closest&&e.target.closest
 }catch(e){if(window.console)console.log('user settings:',e);}})();
 </script></body></html>
 """
+PAGE_HTML = PAGE_HTML.replace("/*TOPTOK*/[]", json.dumps([[n, smp, v, d] for n, _v, _dc, smp, d in TOP_TOKENS for v in [_dc]]))
 
 
 # --------------------------------------------------------------------------
@@ -9580,11 +10514,317 @@ def selftest():
                 json.dump({"thetis_buttons": tbx}, _f)
             _lay = _kts.read_button_layout(_pth)
             check("setup reads the saved text size (%s -> %s) after style, 5th value of the layout" % (_t, _want),
-                  _lay is not None and len(_lay) == 5 and _lay[4] == _want and _lay[1] == 5)
+                  _lay is not None and len(_lay) == 8 and _lay[4] == _want and _lay[1] == 5 and _lay[5] == {} and _lay[6] == {})
     _src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "kpa_thetis_setup.py"), encoding="utf-8").read()
     check("Thetis buttons use the shorter names (KEY SOFT / KEY HW, DUMMY, CLR FAULT, AUTO ID)",
           '"KEY SOFT", "KEY HW"' in _src and 'B("DUMMY", "DUMMY"' in _src and '"CLR FAULT", "NO FAULT"' in _src
           and 'B("AUTO ID", "AUTO ID"' in _src and "KEY: SOFT" not in _src)
+
+    print("-- Button look designer (3.0ja) --")
+    _lk = {"font": "Arial Black", "bold": True, "size": 16, "on": "#FFD700", "off": "#e6e6e6", "border": "#000000",
+           "text": "#000000", "bw": 5, "radius": 30, "short": True}
+    _c1, _c2 = clean_look(_lk), _kts.clean_look(_lk)
+    check("look: the bridge and the setup program clean it the same way (colours lower case)",
+          _c1 == _c2 and _c1["on"] == "#ffd700" and _c1["font"] == "Arial Black" and _c1["size"] == 16 and _c1["short"] is True)
+    _bad = clean_look({"font": "Comic", "size": 99, "on": "red", "bw": 50, "radius": -3, "text": "#12"})
+    check("look: unknown font, bad colours and out-of-range numbers fall back or are limited",
+          _bad["font"] == "Verdana" and _bad["size"] == 48 and _bad["on"] == "#284096" and _bad["text"] == "#ffffff"
+          and _bad["bw"] == 8 and _bad["radius"] == 0 and clean_look(None) == {} and clean_look({}) == {} and clean_look("x") == {})
+    check("look: a text size under 6 becomes 6 (0 = auto)", clean_look({"size": 3})["size"] == 6 and clean_look({"size": 0})["size"] == 0)
+    ok_, msg_ = bridge.do_action("thetis_buttons", {"look": _lk, "columns": 2})
+    check("look saved with the columns, kept in the settings file and shown in the panel state",
+          ok_ and bridge.thetis_buttons["look"] == _c1 and bridge.settings["thetis_buttons"]["look"] == _c1
+          and get_state()["thetis_buttons"]["look"]["font"] == "Arial Black" and bridge.thetis_buttons["columns"] == 2)
+    bridge.do_action("thetis_buttons", {"columns": 3})
+    check("changing only the columns keeps the look", bridge.thetis_buttons.get("look") == _c1)
+    bridge.do_action("thetis_buttons_default")
+    check("standard order keeps the look", bridge.thetis_buttons.get("look") == _c1)
+    with _tf.TemporaryDirectory() as _d:
+        _pth = os.path.join(_d, "s.json")
+        with open(_pth, "w", encoding="utf-8") as _f:
+            json.dump({"thetis_buttons": bridge.thetis_buttons}, _f)
+        _lay = _kts.read_button_layout(_pth)
+        check("setup reads the saved look as the 6th value of the layout", _lay is not None and _lay[5] == _c1)
+    _b = _kts.Builder(None, "guid", "TEST")
+    _sp = [dict(on="OPERATE", off="STANDBY", msg_on="a", msg_off="b", led=None)]
+    check("setup builds the buttons with the look and without it (the two differ, 'no look' is unchanged)",
+          _b.buttons(_sp, 2, "KPAB", "legacy", "auto", _c2) != _b.buttons(_sp, 2, "KPAB", "legacy", "auto", None)
+          and _b.buttons(_sp, 2, "KPAB", "legacy", "auto", None) == _b.buttons(_sp, 2, "KPAB", "legacy", "auto"))
+    check("setup: shorter names table (SETTINGS -> SETUP, NO FAULT -> FAULT)",
+          _kts.SHORT_LABELS["SETTINGS"] == "SETUP" and _kts.SHORT_LABELS["NO FAULT"] == "FAULT")
+    ok_, msg_ = bridge.do_action("thetis_buttons", {"look": {}})
+    check("an empty look turns the designer off (no look key kept)",
+          ok_ and "look" not in bridge.thetis_buttons and "look" not in bridge.settings["thetis_buttons"])
+    check("the panel page has the designer: preview, presets, colours, font, size",
+          all(x in PAGE_HTML for x in ('function lkMove', 'draggable', '<select id="d_tbcols"><option>2</option>', 'id="d_lkprev"', 'id="d_lkp_heavy"', 'id="d_lkon"', 'id="d_lkfont"', 'id="d_lksize"', "function lkRender")))
+    bridge.do_action("thetis_buttons", {"order": list(TB_DEFAULT), "columns": 4, "text": "auto"})
+
+    print("-- Title and status line sizes, window colour, whole-window preview (3.0jg) --")
+    _l3 = clean_look({"tsize": 18, "ssize": 4, "back": "#202040", "font": "Impact"})
+    check("look: title size 18, status size limited to 6, own window colour kept; defaults are 12 and no colour",
+          _l3["tsize"] == 18 and _l3["ssize"] == 6 and _l3["back"] == "#202040" and clean_look({"font": "Arial"})["tsize"] == 12
+          and "back" not in clean_look({"font": "Arial"}) and "back" not in clean_look({"back": "blue"})
+          and _kts.clean_look({"tsize": 18, "ssize": 4, "back": "#202040"})["ssize"] == 6
+          and _kts.clean_look({"back": "#202040"})["back"] == "#202040")
+    import uuid as _uu
+    _tops = {}
+    _orig_t = _kts.Builder.text
+
+    def _spy_t(self, text, colour, size=12.0, bold=False, gate=None, font="Verdana"):
+        _tops.setdefault("t", []).append((size, font))
+        return _orig_t(self, text, colour, size, bold, gate, font)
+    _kts.Builder.text = _spy_t
+    try:
+        _bb2 = _kts.Builder(None, str(_uu.uuid4()), "KPAt")
+        _lk3 = clean_look({"tsize": 18, "ssize": 14, "font": "Impact"})
+        _t2, _c2x, _k2 = _kts.build_containers(_bb2, "KPAB", False, (["title", "opr"], 3, "T", "legacy", "auto", _lk3, {}),
+                                               None, None, meterswin=False, custom=([], [], []))
+    finally:
+        _kts.Builder.text = _orig_t
+    _txt = [x for x in _c2x if x[0] == "TEXT_OVERLAY"]
+    check("setup: the title and status lines use the chosen sizes and font; a bigger size gets one more text row per 12 points",
+          (18.0, "Impact") in _tops["t"] and (14.0, "Impact") in _tops["t"]
+          and [x[3] for x in _txt] == [0.0495] * 4 and _kts.text_rows(12) == 1 and _kts.text_rows(13) == 2 and _kts.text_rows(48) == 4)
+    _tops.clear()
+    _kts.Builder.text = _spy_t
+    try:
+        _bb3 = _kts.Builder(None, str(_uu.uuid4()), "KPAt")
+        _t3, _c3x, _k3 = _kts.build_containers(_bb3, "KPAB", False, (["title", "opr"], 3, "T", "legacy", "auto", {}, {}),
+                                               None, None, meterswin=False, custom=([], [], []))
+    finally:
+        _kts.Builder.text = _orig_t
+    check("setup: without a look the title and status lines stay 12 / Verdana, 0.0495 high (unchanged)",
+          [t for t in _tops["t"] if t[0] == 12.0 and t[1] == "Verdana"][:2] == [(12.0, "Verdana")] * 2
+          and [x[3] for x in _c3x if x[0] == "TEXT_OVERLAY"] == [0.0495, 0.0495])
+    check("setup: own window colour becomes the window background, else the style's",
+          _kts.ctrl_back((["opr"], 3, "T", "legacy", "auto", {"back": "#202040"}, {}))["back"] == "255.32.32.64"
+          and _kts.ctrl_back((["opr"], 3, "T", "legacy", "auto", {}, {}))["back"] == "255.72.72.72"
+          and _kts.ctrl_back(None)["back"] == "255.72.72.72")
+    check("the panel page previews the whole window (title, status, buttons) and has the size and colour boxes",
+          all(x in PAGE_HTML for x in ('id="d_lktsize"', 'id="d_lkssize"', 'id="d_lkback"', "AMP 7.178 MHz", "trow=sz=>")))
+
+    print("-- Space under the title and status lines (3.0jm) --")
+    check("look: blank lines under title/status are 0 to 6, default 0, same in the bridge and the setup program",
+          clean_look({"tgap": 4})["tgap"] == 4 and clean_look({"tgap": 99})["tgap"] == 6 and clean_look({"font": "Arial"})["tgap"] == 0
+          and _kts.clean_look({"tgap": 4})["tgap"] == 4 and _kts.clean_look({"tgap": 99})["tgap"] == 6 and _kts.clean_look({"font": "Arial"})["tgap"] == 0)
+    _bg = _kts.build_containers(_kts.Builder(None, str(_uu.uuid4()), "KPAt"), "KPAB", False,
+                                (["title", "opr"], 3, "T", "legacy", "auto", clean_look({"tgap": 3}), {}), None, None, meterswin=False, custom=([], [], []))
+    check("setup: 3 blank lines add 3 extra text rows of the normal height, between the status line and the buttons",
+          [x[3] for x in _bg[1] if x[0] == "TEXT_OVERLAY"] == [0.0495] * 5
+          and [x[0] for x in _bg[1]][:6] == ["TEXT_OVERLAY"] * 5 + ["OTHER_BUTTONS"])
+    check("the panel page has the space box", 'id="d_lktgap"' in PAGE_HTML)
+
+    print("-- Auto with the same size on every button (3.0jn) --")
+    check("look: 'same size on every button' is kept only with Auto, in the bridge and the setup program",
+          clean_look({"uniform": True}).get("uniform") is True and "uniform" not in clean_look({"uniform": True, "size": 16})
+          and "uniform" not in clean_look({"font": "Arial"}) and _kts.clean_look({"uniform": True}).get("uniform") is True
+          and "uniform" not in _kts.clean_look({"uniform": True, "size": 16}))
+    check("the panel page has the same-size switch", 'id="d_lkuni"' in PAGE_HTML)
+
+    print("-- Title/status ticks, status in the title line (3.0jq) --")
+    check("look: no-status, status-in-title and the status parts are kept, defaults leave them out, same in both programs",
+          clean_look({"nostatus": True, "merge": True, "spart": "fm"}).get("spart") == "mf" and clean_look({"merge": True}).get("merge") is True
+          and clean_look({"nostatus": True}).get("nostatus") is True and "spart" not in clean_look({"font": "Arial"})
+          and "merge" not in clean_look({"font": "Arial"}) and "nostatus" not in clean_look({"font": "Arial"})
+          and clean_look({"spart": "xr"}).get("spart") == "r"
+          and _kts.clean_look({"nostatus": True, "merge": True, "spart": "fm"}).get("spart") == "mf"
+          and _kts.clean_look({"merge": True}).get("merge") is True and "spart" not in _kts.clean_look({"font": "Arial"}))
+    _texts = []
+    _orig_t2 = _kts.Builder.text
+
+    def _spy_t2(self, text, colour, size=12.0, bold=False, gate=None, font="Verdana"):
+        _texts.append(text)
+        return _orig_t2(self, text, colour, size, bold, gate, font)
+
+    def _build_txt(look, order=("title", "opr")):
+        del _texts[:]
+        _kts.Builder.text = _spy_t2
+        try:
+            r_ = _kts.build_containers(_kts.Builder(None, str(_uu.uuid4()), "KPAt"), "KPAB", False,
+                                       (list(order), 3, "T", "legacy", "auto", clean_look(look), {}), None, None, meterswin=False, custom=([], [], []))
+        finally:
+            _kts.Builder.text = _orig_t2
+        return [x for x in r_[1] if x[0] == "TEXT_OVERLAY"], list(_texts)
+    def _ctl(t_):
+        return [x for x in t_ if any(k_ in x for k_ in ("head_ctrl", "amp_mode_s", "amp_freq_line", "rx_text"))
+                and "bridge_version" not in x and "amp_atu" not in x]       # (the readings window has similar lines)
+    _r0, _t0 = _build_txt({"font": "Arial"})
+    _c0 = _ctl(_t0)
+    check("setup: normal = a title row and a status row", len(_r0) == 2 and len(_c0) == 2 and "head_ctrl" in _c0[0]
+          and "amp_mode_s" in _c0[1] and "amp_freq_line" in _c0[1] and "rx_text" in _c0[1])
+    _r1, _t1 = _build_txt({"merge": True})
+    _c1 = _ctl(_t1)
+    check("setup: status in the title line = one row holding the title and the status", len(_r1) == 1 and len(_c1) == 1
+          and "head_ctrl" in _c1[0] and "amp_mode_s" in _c1[0] and "rx_text" in _c1[0])
+    _r2, _t2 = _build_txt({"nostatus": True})
+    _c2 = _ctl(_t2)
+    check("setup: no status line = the title row only", len(_r2) == 1 and len(_c2) == 1 and "head_ctrl" in _c2[0] and "amp_mode_s" not in _c2[0])
+    _r3, _t3 = _build_txt({"spart": "fr"})
+    _c3 = _ctl(_t3)
+    check("setup: the status shows only the chosen parts", len(_c3) == 2 and "amp_freq_line" in _c3[1] and "rx_text" in _c3[1] and "amp_mode_s" not in _c3[1])
+    _r4, _t4 = _build_txt({"font": "Arial"}, order=("opr",))
+    _c4 = _ctl(_t4)
+    check("setup: title line off = the status row only", len(_r4) == 1 and len(_c4) == 1 and "amp_mode_s" in _c4[0] and "head_ctrl" not in _c4[0])
+    _r5, _t5 = _build_txt({"merge": True}, order=("opr",))
+    _c5 = _ctl(_t5)
+    check("setup: status-in-title without a title keeps a normal status line", len(_r5) == 1 and len(_c5) == 1 and "amp_mode_s" in _c5[0])
+    check("the panel page has the title, status and merge ticks under the designer heading",
+          PAGE_HTML.index('id="d_lkshowtitle"') > PAGE_HTML.index("Button look designer <span")
+          and PAGE_HTML.index('id="d_tbtitle"') > PAGE_HTML.index("Button look designer <span")
+          and PAGE_HTML.index('id="d_tbcols"') > PAGE_HTML.index("Button look designer <span")
+          and all(x in PAGE_HTML for x in ('id="d_lkshowstat"', 'id="d_lkmerge"', 'id="d_lksm"', 'id="d_lksf"', 'id="d_lksr"')))
+
+    print("-- Applet toggle and the knob page (3.0jt) --")
+    with urllib.request.urlopen(base + "/knob", timeout=3) as r_:
+        _kp = r_.read().decode("utf-8")
+    check("the knob page /knob is served with the function catalog and the live status",
+          "__KNOB_CATALOG__" not in _kp and "__VERSION__" not in _kp and "knob_set" in _kp and "knob_try" in _kp
+          and json.loads(re.search(r'id="knobcat">(.*?)</script>', _kp, re.S).group(1))["events"][0][0] == KNOB_EVENT_IDS[0])
+    class _FakeProc:
+        def __init__(self): self.dead = False
+        def poll(self): return 1 if self.dead else None
+        def terminate(self): self.dead = True
+    _fp = _FakeProc()
+    APPLET_PROC[0] = _fp
+    _okt, _mt = bridge.do_action("applet_window")
+    check("the Applet button is a toggle: a second press closes the window", _okt and _fp.dead and "closed" in _mt and not applet_window_open())
+    _fk = _FakeProc()
+    KNOB_PROC[0] = _fk
+    _ok2, _m2 = bridge.do_action("open_knob")
+    check("the FlexKnb button is a toggle too: a second press closes the knob window", _ok2 and _fk.dead and "closed" in _m2 and not applet_window_open(KNOB_PROC))
+    check("the FlexKnb button opens the knob page, the Applet button is in the standard list",
+          "window.open('/knob'" in PAGE_HTML and "open_applet" in TB_DEFAULT)
+
+    print("-- FlexKnb button and your own top lines (3.0jr) --")
+    check("FlexKnb: in the standard list in the bridge and the setup, and lit by the knob",
+          "flexknb" in TB_DEFAULT and "flexknb" in TB_IDS and "flexknb" in _kts.DEFAULT_BUTTONS and "flexknb" in _kts.BUTTON_IDS
+          and MMIO_COMMANDS.get("KPA_OPEN_KNOB") == "open_knob" and "flexknb:['FlexKnb','FlexKnb',m=>m.knob_connected==1" in PAGE_HTML
+          and "'flexknb'" in PAGE_HTML.split("const LK_LIT=")[1][:90])
+    _kcont = _kts.build_containers(_kts.Builder(None, str(_uu.uuid4()), "KPAt"), "KPAB", False,
+                                   (["flexknb"], 2, "T", "legacy", "auto", {}, {}, {}), None, None, meterswin=False, custom=([], [], []))
+    import base64 as _b64, gzip as _gz
+    _dec = lambda s_: _gz.decompress(_b64.b64decode(s_.split("|", 1)[1].replace("[backslash]", "/")))
+    check("FlexKnb: the setup makes the button with the open-knob message and an LED lit by knob_connected",
+          any(b"KPA_OPEN_KNOB" in _dec(x_[1]) and b"FlexKnb" in _dec(x_[1]) for x_ in _kcont[1] if x_[0] == "OTHER_BUTTONS")
+          and any(b"knob_connected" in _dec(x_[1]) for x_ in _kcont[1] if x_[0] == "LED"))
+    _ln = {"use": True, "items": [
+        {"on": True, "text": "$TITLE $OPR", "size": 20, "font": "Arial", "color": "#ff0000", "bold": True},
+        {"on": True, "text": "SWR {swr} $NOPE {nope} 50%", "size": 12, "font": "Tahoma", "color": "bad", "bold": False},
+        {"on": False, "text": "hidden", "size": 12}, {"on": True, "text": "x"}, {"on": True, "text": "fifth"}]}
+    _cl = clean_lines(_ln)
+    check("own lines: kept to four, odd characters and unknown {names} removed, colour and size fixed, same in both programs",
+          len(_cl["items"]) == 4 and _cl["use"] is True and _cl["items"][1]["text"] == "SWR $SWR $NOPE  50" and _cl["items"][1]["color"] == "#00ff00"
+          and _cl["items"][0]["color"] == "#ff0000" and _cl["items"][1]["bold"] is False
+          and _cl == _kts.clean_lines(_ln) and clean_lines({}) == {} and clean_lines({"items": []}) == {}
+          and clean_lines({"items": [{"size": 99, "text": "a"}]})["items"][0]["size"] == 48)
+    _r7 = None
+    _o = bridge.do_action("thetis_buttons", {"lines": _ln})
+    check("own lines: saved with the buttons, kept when something else changes, cleared with an empty value",
+          _o[0] and bridge.thetis_buttons.get("lines") == _cl and bridge.settings["thetis_buttons"]["lines"] == _cl
+          and bridge.do_action("thetis_buttons", {"columns": 3})[0] and bridge.thetis_buttons.get("lines") == _cl
+          and bridge.do_action("thetis_buttons_default", {})[0] and bridge.thetis_buttons.get("lines") == _cl
+          and bridge.do_action("thetis_buttons", {"lines": {}})[0] and "lines" not in bridge.thetis_buttons)
+    def _build_own(lines, look=None):
+        del _texts[:]
+        _kts.Builder.text = _spy_t2
+        try:
+            r_ = _kts.build_containers(_kts.Builder(None, str(_uu.uuid4()), "KPAt"), "KPAB", False,
+                                       (["title", "opr"], 3, "T", "legacy", "auto", clean_look(look or {"font": "Arial"}), {}, clean_lines(lines)),
+                                       None, None, meterswin=False, custom=([], [], []))
+        finally:
+            _kts.Builder.text = _orig_t2
+        return [x for x in r_[1] if x[0] == "TEXT_OVERLAY"], list(_texts)
+    _ro, _to = _build_own(_ln)
+    _co = _ctl(_to) + [x for x in _to if "amp_swr" in x]
+    check("setup: own lines replace the title and status rows (one row per ticked line, extra blank rows for the big one)",
+          len([x for x in _to if "head_ctrl" in x]) == 1 and any("amp_mode_s" in x for x in _to) and any("%precis=1%%" in x and "amp_swr" in x for x in _to)
+          and not any("hidden" in x for x in _to) and any(x == "x" or x.endswith("x") for x in _to))
+    _rq, _tq = _build_own({"use": True, "items": [{"on": True, "text": "$OPR $freq $RXLVLdBm $5", "size": 12}]})
+    check("setup: $NAME in any case, longest known name, unknown $words and prices stay as typed",
+          any("amp_mode_s" in x and "amp_freq_line" in x and "rx_text" in x and x.endswith("dBm $5") for x in _tq))
+    _rn, _tn = _build_own({"use": True, "items": [{"on": False, "text": "off"}]})
+    check("setup: own lines all unticked = no title and no status line at all", not _ctl(_tn))
+    check("setup: with own lines the standard status text is not drawn", not any("AMP %" in x and "amp_freq_line" in x and "rx_text" in x for x in _ctl(_to)))
+    _ro2, _to2 = _build_own({"use": False, "items": _ln["items"]})
+    check("setup: own lines switched off = the standard title and status", len(_ctl(_to2)) == 2 and "head_ctrl" in _ctl(_to2)[0])
+    check("the panel page has the own-lines box, the insert list and every item name",
+          all(x in PAGE_HTML for x in ('id="d_lnuse"', 'id="d_lnbox"', 'id="d_lnfill"', 'function lnBuild', 'function lnSample'))
+          and all(('"%s"' % t[0]) in PAGE_HTML for t in TOP_TOKENS) and "/*TOPTOK*/" not in PAGE_HTML
+          and [t[0] for t in TOP_TOKENS] == [t[0] for t in _kts.TOP_TOKENS])
+
+    print("-- More fonts, looks keep your columns (3.0jf) --")
+    check("fonts: the narrow and heavy ones are accepted in the bridge and in the setup program, the same list in both",
+          all(clean_look({"font": f})["font"] == f and _kts.clean_look({"font": f})["font"] == f
+              for f in ("Arial Narrow", "Impact", "Segoe UI Black", "Segoe UI Semibold", "Trebuchet MS", "Franklin Gothic Medium"))
+          and tuple(LOOK_FONTS) == tuple(_kts.LOOK_FONTS) and all(('<option>%s</option>' % f) in PAGE_HTML for f in LOOK_FONTS))
+    check("a ready-made look does not change the columns", "columns:p.cols" not in PAGE_HTML and "p.cols" not in PAGE_HTML)
+
+    print("-- Button names (3.0jd) --")
+    check("names: only known buttons, plain characters, 12 long; empty ones are dropped; gap and title never",
+          clean_labels({"opr": {"on": " RUN<b>% ", "off": "x" * 30}, "bogus": {"on": "A"}, "gap": {"on": "A"}, "title": {"on": "A"},
+                        "tune": {"on": "", "off": ""}, "atu": "x"}) == {"opr": {"on": "RUNb", "off": "x" * 12}}
+          and clean_labels(None) == {} and clean_labels([1]) == {})
+    _lbs = {"opr": {"on": "RUN", "off": "STBY"}, "dummy": {"on": "DMY"}}
+    ok_, msg_ = bridge.do_action("thetis_buttons", {"labels": _lbs})
+    check("names saved with the settings and shown in the panel state",
+          ok_ and bridge.thetis_buttons["labels"] == _lbs and get_state()["thetis_buttons"]["labels"]["opr"]["on"] == "RUN"
+          and bridge.settings["thetis_buttons"]["labels"] == _lbs)
+    bridge.do_action("thetis_buttons", {"columns": 3})
+    bridge.do_action("thetis_buttons_default")
+    check("changing the columns or the order keeps the names", bridge.thetis_buttons.get("labels") == _lbs)
+    check("the bridge and the setup program clean names the same way", clean_labels(_lbs) == _kts.clean_labels(_lbs))
+    with _tf.TemporaryDirectory() as _d:
+        _pth = os.path.join(_d, "s.json")
+        with open(_pth, "w", encoding="utf-8") as _f:
+            json.dump({"thetis_buttons": bridge.thetis_buttons}, _f)
+        _lay = _kts.read_button_layout(_pth)
+        check("setup reads the names as the 7th value of the layout", _lay is not None and len(_lay) == 8 and _lay[6] == _lbs)
+    import uuid as _uu
+    _cap = {}
+    _orig_b = _kts.Builder.buttons
+
+    def _spy(self, spec, columns, out4, style="default", text="auto", look=None):
+        _cap["spec"] = spec
+        return _orig_b(self, spec, columns, out4, style, text, look)
+    _kts.Builder.buttons = _spy
+    try:
+        _bb = _kts.Builder(None, str(_uu.uuid4()), "KPAt")
+        _lk2 = clean_look({"short": True, "font": "Arial"})
+        _kts.build_containers(_bb, "KPAB", False, (["opr", "tune", "open_panel", "dummy", "fault"], 3, "T", "legacy", "auto", _lk2, _lbs),
+                              None, None, meterswin=False, custom=([], [], []))
+    finally:
+        _kts.Builder.buttons = _orig_b
+    check("Thetis buttons: your names win, the shorter names fill the rest, others unchanged",
+          [(x["on"], x["off"]) for x in _cap["spec"]] == [("RUN", "STBY"), ("STOP TUNE", "TUNE"), ("SETUP", "SETUP"), ("DMY", "DMY"), ("CLR FLT", "FAULT")])
+    ok_, msg_ = bridge.do_action("thetis_buttons", {"labels": {}})
+    check("empty names turn them off (no labels key kept)", ok_ and "labels" not in bridge.thetis_buttons and "labels" not in bridge.settings["thetis_buttons"])
+    check("the panel page has the name boxes", all(x in PAGE_HTML for x in ('id="d_lbl"', "function lbBuild", 'id="d_lbreset"')))
+    bridge.do_action("thetis_buttons", {"order": list(TB_DEFAULT), "columns": 4, "text": "auto", "look": {}})
+
+    print("-- Container file for the running program (3.0je) --")
+    check("launch command can carry extra options (--make-dat) and stays quoted for cmd",
+          setup_launch_cmd("x.bat", "", "--make-dat") == 'cmd.exe /c ""x.bat" --make-dat"'
+          and setup_launch_cmd("x.bat") == 'cmd.exe /c ""x.bat""')
+    check("setup: --make-dat, --sample and --out exist; sample names per program (Thetis, HL2, SDR-VST3)",
+          all(x in _src for x in ('"--make-dat"', '"--sample"', '"--out"', "def make_container_dat", "def write_container_dat"))
+          and _kts.sample_names("thetis")[0] == "Sample Container.dat"
+          and all(n.endswith(".dat") for pr in ("thetis", "hl2", "vst3") for n in _kts.sample_names(pr))
+          and len({tuple(_kts.sample_names(pr)) for pr in ("thetis", "hl2", "vst3")}) == 3)
+    check("the container file writer picks the .NET dictionary sizes (35 rows -> 37, 6 rows -> 7)",
+          [next(x for x in _kts.DAT_HASH_SIZES if x >= n) for n in (35, 6, 3, 38)] == [37, 7, 3, 79])
+    _bat = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Setup_Thetis_Containers.bat")
+    ok_, msg_ = bridge.do_action("thetis_make_dat", {})
+    check("the panel action refuses cleanly where it cannot run (not Windows / no setup file) and never crashes",
+          isinstance(ok_, bool) and isinstance(msg_, str) and msg_)
+    check("the panel page has the container file button", 'id="d_tbdat"' in PAGE_HTML and "send('thetis_make_dat')" in PAGE_HTML)
+    _sm = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Sample Container.dat")
+    if os.path.exists(_sm):         # only where a container saved from Thetis is next to the program
+        _r, _p = _kts.read_container_dat(_sm)
+        _tmpo = os.path.join(os.path.dirname(_sm), "_selftest_container.dat")
+        _kts.write_container_dat(_tmpo, _r, _p)
+        check("container file: the sample, written again unchanged, reads back the same",
+              _kts.read_container_dat(_tmpo)[1] == _p)
+        os.remove(_tmpo)
 
     print("-- Thetis Controls button order --")
     ok_, msg_ = bridge.do_action("thetis_buttons", {"order": ["tune", "gap", "opr", "bogus", "opr", "fanup"], "columns": 9})
@@ -9679,7 +10919,7 @@ def selftest():
     ok_, msg_ = bridge.do_action("thetis_buttons", {"order": ["opr", "open_help", "open_panel", "open_applet", "open_help"]})
     check("the Help / Settings / Applet buttons can be put in the Controls window",
           ok_ and bridge.thetis_buttons["order"][-3:] == ["open_help", "open_panel", "open_applet"] and "title" not in bridge.thetis_buttons["order"][1:]
-          and "open_applet" not in TB_DEFAULT)
+          and "open_applet" in TB_DEFAULT)
     bridge.do_action("thetis_buttons_default")
 
     c = setup_launch_cmd(r"C:\Radio Scripts\Setup_Thetis_Containers.bat", "kpa1500_settings.json")
@@ -10947,7 +12187,10 @@ def selftest():
     thetis.send_text("trx:0,true;")
     wait_for(lambda: amp.keyed)
     amp.keyed = False                       # the amp loses the key (e.g. a dropped UDP packet)
+    global KEY_RESEND
+    _kr, KEY_RESEND = KEY_RESEND, True       # 3.0ib: the resend is off in the test build; test the code path anyway
     check("a keyed state the amp does not confirm is sent again", wait_for(lambda: amp.keyed, 3.0))
+    KEY_RESEND = _kr
     bridge.do_action("toggle_key")
     check("switching back to hardware key while transmitting releases the amp at once",
           bridge.key_mode == "hardware" and wait_for(lambda: not amp.keyed))
@@ -10997,6 +12240,52 @@ def selftest():
           and bridge.mmio_vars()["portwarn_text"] == "TEST PORT PROBLEM")
     bridge.port_warn = ""
     check("the port warning is cleared when the problem is gone", bridge.mmio_vars()["portwarn"] == 0)
+
+    # ---- 3.0j: other bridges on the network ----
+    pl = bridge.peer
+    me_amp = bridge.amp.addr[0]
+    bc = pl.beacon()
+    check("the bridge announces its computer, version, amp, radio program and connections",
+          bc["ver"] == VERSION and bc["amp"] == me_amp and "radio_program" in bc and "flex_ok" in bc
+          and bc["mode"] == "active" and json.loads(json.dumps(bc))["id"] == pl.id)
+    pl.handle({"kpa_bridge": 1, "id": "aaaa1111", "host": "ASUS-WIN-11", "ver": "3.0j", "amp": me_amp,
+               "amp_ok": True, "tci_ok": True, "radio_program": "Thetis HL2", "flex_ok": False, "mode": "active"}, "10.9.9.9")
+    pl.handle({"kpa_bridge": 1, "id": "bbbb2222", "host": "OTHER-SITE", "ver": "3.0j", "amp": "10.1.1.1",
+               "amp_ok": True, "tci_ok": False, "radio_program": "", "flex_ok": True, "mode": "active"}, "10.9.9.8")
+    pst = bridge.state()["peers"]
+    byid_ = {x["id"]: x for x in pst["list"]}
+    check("another bridge on the same amp is found and shows its radio program and connections",
+          byid_["aaaa1111"]["same_amp"] and byid_["aaaa1111"]["radio_program"] == "Thetis HL2"
+          and byid_["aaaa1111"]["amp_ok"] and byid_["aaaa1111"]["tci_ok"])
+    check("a bridge on a different amp is listed but not marked as the same amp",
+          (not byid_["bbbb2222"]["same_amp"]) and byid_["bbbb2222"]["flex_ok"])
+    pl.handle({"kpa_bridge": 1, "id": "aaaa1111", "cmd": "standdown", "to": "not-me", "host": "X"}, "10.9.9.9")
+    check("a stand-down request meant for another bridge is ignored", not pl.watch_only)
+    amp.mode = 1
+    pl.handle({"kpa_bridge": 1, "id": "aaaa1111", "cmd": "standdown", "to": pl.id, "host": "ASUS-WIN-11"}, "10.9.9.9")
+    check("a stand-down request makes this bridge WATCH ONLY and records who took it over",
+          pl.watch_only and bridge.amp.watch_only and pl.taken_by and pl.taken_by["host"] == "ASUS-WIN-11"
+          and bridge.state()["peers"]["taken_by"]["ip"] == "10.9.9.9" and pl.beacon()["mode"] == "watch")
+    bridge.amp.set("^OS0;")
+    time.sleep(0.3)
+    check("a bridge that was taken over sends nothing to the amp", amp.mode == 1)
+    okw_, msgw_ = bridge.do_action("standby")
+    check("pressing Standby on a taken-over bridge is refused with a clear message",
+          (not okw_) and "WATCH ONLY" in msgw_ and amp.mode == 1)
+    bridge.do_action("peer_resume")
+    bridge.amp.set("^OS0;")
+    check("Take back / Resume control lets the bridge send to the amp again",
+          (not pl.watch_only) and wait_for(lambda: amp.mode == 0, 2))
+    bridge.do_action("operate")
+    wait_for(lambda: amp.mode == 1, 2)
+    bridge.do_action("peer_watch")
+    check("the user can choose WATCH ONLY (nothing is sent, no 'taken over' message)",
+          pl.watch_only and pl.taken_by is None and bridge.state()["peers"]["watch_why"] == "you")
+    bridge.do_action("peer_resume")
+    pl.peers["aaaa1111"]["seen"] = time.time() - 60
+    pl.expire()
+    check("a bridge that stops announcing is dropped from the list", "aaaa1111" not in pl.peers)
+    bridge.do_action("operate")
 
     bridge.stop.set()
     bridge.lp.stop.set()

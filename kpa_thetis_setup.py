@@ -773,7 +773,7 @@ class Builder:
             set_lib_version(s.root, self.lib)
         return s
 
-    def text(self, text, colour, size=12.0, bold=False, gate=None):
+    def text(self, text, colour, size=12.0, bold=False, gate=None, font="Verdana"):
         s = self._tpl("TEXT_OVERLAY")
         for k in ("_text_1", "_text_2"):
             s.set_str(k, text)
@@ -782,7 +782,7 @@ class Builder:
         for k in ("_font_size_1", "_font_size_2"):
             s.set_num(k, size)
         for k in ("_font_family_1", "_font_family_2"):
-            s.set_str(k, "Verdana")
+            s.set_str(k, font)
         for k in ("_font_style_1", "_font_style_2"):
             s.set_enum(k, 1 if bold else 0)
         s.set_num("_spacerPadding", 0.046)
@@ -835,7 +835,7 @@ class Builder:
         s.set_num("led_process_when_hidden", True)
         return self._out(s, "LED")
 
-    def buttons(self, spec, columns, out4, style="default", text="auto"):
+    def buttons(self, spec, columns, out4, style="default", text="auto", look=None):
         """spec: list of dicts on, off, msg_on, msg_off, led(4char or None)"""
         s = self._tpl("OTHER_BUTTONS")
         s.set_num("buttonbox_columns", columns)
@@ -854,6 +854,23 @@ class Builder:
                 s.set_color("buttonbox_%s_colour" % key, st[key])
             s.set_num("buttonbox_radius", st["radius"])
             s.set_num("buttonbox_border", st["borderw"])
+        if look:        # the Button look designer overrides the style and the text size
+            s.set_str("_font_family_1", look["font"])
+            s.set_enum("_font_style_1", 1 if look["bold"] else 0)
+            if look["size"]:
+                s.set_num("buttonbox_fix_text_size", True)
+                s.set_num("buttonbox_font_scale", 0.42)
+                s.set_num("_font_size_1", float(look["size"]))
+            else:
+                s.set_num("buttonbox_fix_text_size", False)
+                s.set_num("buttonbox_font_scale", AUTO_FONT_SCALE)
+            rgb = lambda h: 0xFF000000 | int(h[1:], 16)
+            for key, col in (("fill", look["off"]), ("off", look["off"]), ("on", look["on"]),
+                             ("border", look["border"]), ("font", look["text"])):
+                s.set_color("buttonbox_%s_colour" % key, rgb(col))
+            s.set_color("buttonbox_hover_colour", rgb(look["border"]))
+            s.set_num("buttonbox_border", look["bw"] / 100.0)
+            s.set_num("buttonbox_radius", look["radius"] / 100.0)
         for n in range(31):
             ms = s.node("buttonbox_other_buttons_macro_settings_%d" % n)
             ms = copy.deepcopy(ms)
@@ -1518,6 +1535,11 @@ def items_of(db, cid):
 GEO_H = {"TEXT_OVERLAY": 0.0495, "CUSTOM_METER_BAR": 0.0910, "OTHER_BUTTONS": 0.36, "LED": 0.0}
 
 
+def text_rows(size):
+    """Thetis gives every text line one fixed-height row and draws the text from its top: a bigger size needs more rows"""
+    return max(1, int(-(-float(size) // 12.0)))
+
+
 def text_row(size):
     """row height (a fraction of the window WIDTH) Thetis uses for text of this size"""
     return round(0.0495 + (size - 12.0) * 0.009, 4)
@@ -1569,7 +1591,7 @@ def container_rows(cid, notes, width, height, items, x=100, y=100, nfields=23):
 
 
 DEFAULT_BUTTONS = ["opr", "atu", "ant", "amp", "tune", "atutune", "sot", "dummy", "key",
-                   "fault", "lpalarm", "lpmode", "fandn", "fanup", "open_help", "open_panel"]
+                   "fault", "lpalarm", "lpmode", "fandn", "fanup", "flexknb", "open_help", "open_panel", "open_applet"]
 BUTTON_IDS = set(DEFAULT_BUTTONS) | {"gap", "title", "open_help", "open_panel", "open_applet", "open_take", "idnow", "idauto"}
 
 
@@ -1682,6 +1704,158 @@ def clean_text(x):
     return x if x in TEXT_SIZES else "auto"
 
 
+# "Button look" designer (3.0ja): free choices on top of the style, for the Controls window only.
+LOOK_FONTS = ("Verdana", "Arial", "Arial Black", "Arial Narrow", "Segoe UI", "Segoe UI Semibold", "Segoe UI Black", "Tahoma", "Trebuchet MS", "Franklin Gothic Medium", "Impact", "Calibri", "Lucida Console", "Consolas")
+SHORT_LABELS = {"SETTINGS": "SETUP", "NO FAULT": "FAULT", "CLR FAULT": "CLR FLT", "TAKE CTRL": "TAKE"}
+
+
+def clean_labels(x):
+    """your own button names: {button id: {"on": text, "off": text}} (12 plain characters at most)"""
+    out = {}
+    if not isinstance(x, dict):
+        return out
+    for k, v in x.items():
+        if k not in BUTTON_IDS or k in ("gap", "title") or not isinstance(v, dict):
+            continue
+        d = {}
+        for w in ("on", "off"):
+            t = v.get(w)
+            if isinstance(t, str):
+                t = "".join(c for c in t if 32 <= ord(c) < 127 and c not in "%|<>&\"").strip()[:12]
+                if t:
+                    d[w] = t
+        if d:
+            out[k] = d
+    return out
+
+
+def _hex(x, default):
+    import re as _re
+    return x.lower() if isinstance(x, str) and _re.fullmatch(r"#[0-9a-fA-F]{6}", x) else default
+
+
+def clean_look(x):
+    """{} = no look chosen (the style and text size decide). Else font, bold, size, colours, border, roundness, short."""
+    if not isinstance(x, dict) or not x:
+        return {}
+    try:
+        size = max(0, min(48, int(round(float(x.get("size", 0))))))
+    except (TypeError, ValueError):
+        size = 0
+    if 0 < size < 6:
+        size = 6
+    try:
+        bw = max(0, min(8, int(x.get("bw", 3))))
+    except (TypeError, ValueError):
+        bw = 3
+    try:
+        rad = max(0, min(50, int(x.get("radius", 45))))
+    except (TypeError, ValueError):
+        rad = 45
+    def _gap(v):
+        try:
+            return max(0, min(6, int(round(float(v)))))
+        except (TypeError, ValueError):
+            return 0
+
+    def _sz(v):
+        try:
+            return max(6, min(48, int(round(float(v)))))
+        except (TypeError, ValueError):
+            return 12
+    out = {"font": x.get("font") if x.get("font") in LOOK_FONTS else "Verdana", "bold": bool(x.get("bold")),
+           "size": size, "on": _hex(x.get("on"), "#284096"), "off": _hex(x.get("off"), "#141414"),
+           "border": _hex(x.get("border"), "#5a5a5a"), "text": _hex(x.get("text"), "#ffffff"),
+           "bw": bw, "radius": rad, "short": bool(x.get("short")),
+           "tsize": _sz(x.get("tsize", 12)), "ssize": _sz(x.get("ssize", 12)), "tgap": _gap(x.get("tgap", 0))}
+    if _hex(x.get("back"), ""):
+        out["back"] = _hex(x.get("back"), "")        # your own window colour (absent = the style's)
+    if x.get("uniform") and not size:
+        out["uniform"] = True                        # Auto, but one text size for all buttons
+    if x.get("nostatus"):
+        out["nostatus"] = True                       # no status line
+    if x.get("merge"):
+        out["merge"] = True                          # the status goes in the title line
+    sp_ = "".join(c for c in "mfr" if c in str(x.get("spart", "mfr")))
+    if sp_ != "mfr":
+        out["spart"] = sp_                           # m = ON OPR, f = AMP frequency, r = RX level
+    return out
+
+
+def ctrl_back(layout):
+    """{"back": "255.R.G.B"} for the Controls window: your own colour from the designer, else the style's (None = black)"""
+    st = BUTTON_STYLES.get(layout[3] if layout and len(layout) > 3 else "legacy")
+    lk = layout[5] if (layout and len(layout) > 5) else {}
+    if lk and lk.get("back"):
+        h = lk["back"]
+        return dict(st or {}, back="255.%d.%d.%d" % (int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)))
+    return st
+
+
+# Items for your own top lines of the Controls window: $NAME in the line text (e.g. $OPR $FREQ $RXLVL) becomes the live value.
+# (name, bridge variable, one decimal?, sample shown in the preview, what it is). Same list in kpa_bridge.py.
+TOP_TOKENS = [
+    ("TITLE", "head_ctrl", False, "KPA Bridge", "Window title (a warning shows instead when there is one)"),
+    ("VER", "bridge_version", False, "v3.0", "Bridge version"),
+    ("STATE", "amp_power", False, "ON", "Amp power: ON, OFF or NO LINK"),
+    ("OPR", "amp_mode_s", False, "OPR", "OPR or STBY"),
+    ("MODE", "amp_mode", False, "OPERATE", "OPERATE or STANDBY"),
+    ("FREQ", "amp_freq_line", False, "7.178 MHz", "Amp frequency"),
+    ("RXLVL", "rx_text", False, "RX -80 dBm", "Receive level as text"),
+    ("RXDBM", "rx_dbm", False, "-80", "Receive level, number"),
+    ("ATU", "amp_atu", False, "INLINE", "ATU: INLINE or BYPASS"),
+    ("ANT", "amp_ant", False, "1", "Antenna number"),
+    ("FWD", "amp_fwd", False, "0", "Forward power, W"),
+    ("REFL", "amp_refl", False, "0", "Reflected power, W"),
+    ("SWR", "amp_swr", True, "1.1", "SWR at the amp"),
+    ("DRIVE", "amp_drive", False, "0", "Drive power, W"),
+    ("DRIVESRC", "amp_drive_src", False, "radio", "Where the drive figure came from"),
+    ("GAIN", "amp_gain_db", True, "13.2", "Amp gain, dB"),
+    ("TEMP", "amp_temp", False, "38", "PA temperature, C"),
+    ("VOLTS", "amp_volts", True, "50.1", "PA volts"),
+    ("AMPS", "amp_amps", True, "0.4", "PA amps"),
+    ("FAN", "amp_fan", False, "2", "Fan speed"),
+    ("FAULT", "amp_fault_text", False, "no fault", "Fault in words"),
+    ("SOT", "amp_sot_text", False, "ON", "Standby-on-Tune: ON or OFF"),
+    ("KEY", "key_text", False, "SOFT", "Keying: SOFT or HW"),
+    ("IDNEXT", "id_text", False, "ID next 14:10", "Auto ID: next time"),
+    ("WARN", "warn_text", False, "", "Warning text (empty when all is well)"),
+    ("KNOB", "knob_now", False, "VFO A tuning", "What the FlexControl knob does now"),
+    ("KNOBON", "knob_on", False, "on COM12", "FlexControl connection"),
+    ("LPWR", "lp_pwr", False, "0", "LP-100A power, W"),
+    ("LPSWR", "lp_swr", True, "1.0", "LP-100A SWR"),
+]
+TOP_LINES_MAX = 4
+TOP_LINE_COLOURS = ("#ffff80", "#00ff00", "#ffffff", "#ffffff")
+
+
+def clean_lines(x):
+    """your own top lines: {"use": bool, "items": [{on, text, size, font, color, bold} x up to 4]} or {} when there are none"""
+    if not isinstance(x, dict) or not isinstance(x.get("items"), list):
+        return {}
+    names = {t[0] for t in TOP_TOKENS}
+    items = []
+    for i, it in enumerate(x["items"][:TOP_LINES_MAX]):
+        if not isinstance(it, dict):
+            continue
+        txt = "".join(c for c in str(it.get("text", "")) if 32 <= ord(c) < 127 and c not in "%|<>&\"").strip()[:80]
+        txt = re.sub(r"\{(\w*)\}", lambda m: ("$" + m.group(1).upper()) if m.group(1).upper() in names else "", txt)   # old {name} form
+        try:
+            sz = max(6, min(48, int(round(float(it.get("size", 12))))))
+        except (TypeError, ValueError):
+            sz = 12
+        col = str(it.get("color", ""))
+        if not re.match(r"^#[0-9a-fA-F]{6}$", col):
+            col = TOP_LINE_COLOURS[min(i, TOP_LINES_MAX - 1)]
+        items.append({"on": bool(it.get("on")), "text": txt, "size": sz,
+                      "font": it.get("font") if it.get("font") in LOOK_FONTS else "Verdana",
+                      "color": col.lower(), "bold": it.get("bold") is not False})
+    if not items:
+        return {}
+    return {"use": bool(x.get("use")), "items": items}
+
+
+
 def read_button_layout(path):
     """(order, columns) from the bridge settings file, or None for the standard layout"""
     try:
@@ -1702,7 +1876,7 @@ def read_button_layout(path):
     if not [x for x in order if x not in ("gap", "title")]:
         return None
     return (order, max(2, min(6, cols)), clean_title(tb.get("title"), TITLE_CTRL), clean_style(tb.get("style")),
-            clean_text(tb.get("text")))
+            clean_text(tb.get("text")), clean_look(tb.get("look")), clean_labels(tb.get("labels")), clean_lines(tb.get("lines")))
 
 
 def lp100_from_settings(path):
@@ -1728,8 +1902,8 @@ def build_containers(b, out4, lp100, layout=None, meters=None, knobwin=None, met
     # so no extra line is added for warnings: they replace the first line.
     fl = {"pre": "", "gate": None}
 
-    def txt(text, colour, size=12.0, bold=False):
-        return b.text(fl["pre"] + text, colour, size, bold, gate=fl["gate"])
+    def txt(text, colour, size=12.0, bold=False, font="Verdana"):
+        return b.text(fl["pre"] + text, colour, size, bold, gate=fl["gate"], font=font)
 
     def first(pre, gate):
         fl.update(pre=pre, gate=gate)
@@ -1809,6 +1983,7 @@ def build_containers(b, out4, lp100, layout=None, meters=None, knobwin=None, met
             "lpmode": B("LP MODE", "LP MODE", "KPA_LP_MODE", "KPA_LP_MODE"),
             "fandn": B("FAN -", "FAN -", "KPA_FAN_DOWN", "KPA_FAN_DOWN"),
             "fanup": B("FAN +", "FAN +", "KPA_FAN_UP", "KPA_FAN_UP"),
+            "flexknb": B("FlexKnb", "FlexKnb", "KPA_OPEN_KNOB", "KPA_OPEN_KNOB", L("KNB", "%%%s.knob_connected%% == 1" % T)),
             "idnow": B("ID NOW", "ID NOW", "KPA_ID_NOW", "KPA_ID_NOW"),
             "idauto": B("AUTO ID", "AUTO ID", "KPA_ID_OFF", "KPA_ID_ON", L("AID", "%%%s.id_enabled%% == 1" % T)),
         }
@@ -1832,11 +2007,20 @@ def build_containers(b, out4, lp100, layout=None, meters=None, knobwin=None, met
     CAT = make_cat(leds)
     order, cols = (layout[0], layout[1]) if layout else (DEFAULT_BUTTONS, 4)
     spec = []
+    look0 = layout[5] if (layout and len(layout) > 5) else {}
+    labels0 = layout[6] if (layout and len(layout) > 6) else {}
     for bid in order:
         if bid == "gap":
             spec.append(dict(on="", off="", msg_on="", msg_off="", led=None, gap=True))
         elif bid in CAT and not (bid.startswith("lp") and not lp100):
-            spec.append(CAT[bid])
+            sp = CAT[bid]
+            if look0 and look0.get("short"):
+                sp = dict(sp, on=SHORT_LABELS.get(sp["on"], sp["on"]), off=SHORT_LABELS.get(sp["off"], sp["off"]))
+            mine = labels0.get(bid)
+            if mine:        # your own names win over the shorter names
+                on_, off_ = mine.get("on"), mine.get("off")
+                sp = dict(sp, on=on_ or off_ or sp["on"], off=off_ or on_ or sp["off"])
+            spec.append(sp)
     while spec and spec[-1].get("gap"):
         spec.pop()
     spec = spec[:31]
@@ -1844,20 +2028,70 @@ def build_containers(b, out4, lp100, layout=None, meters=None, knobwin=None, met
     cw = ig()
     btn_style = layout[3] if (layout and len(layout) > 3) else "legacy"
     btn_text = layout[4] if (layout and len(layout) > 4) else "auto"
+    btn_look = layout[5] if (layout and len(layout) > 5) else {}
+    if btn_look and btn_look.get("uniform") and not btn_look.get("size"):
+        btn_look = dict(btn_look, size=48)         # Thetis shrinks a fixed size until the longest name fits: same size on all
+    tsz = float(btn_look.get("tsize", 12)) if btn_look else 12.0       # title line size (Button look designer)
+    ssz = float(btn_look.get("ssize", 12)) if btn_look else 12.0       # status line size
+    lfont = btn_look.get("font", "Verdana") if btn_look else "Verdana"
+    tgap = int(btn_look.get("tgap", 0)) if btn_look else 0               # blank lines between the status line and the buttons (Thetis keeps its own row heights)
     show_ctitle = (not layout) or ("title" in order)
     alive_c = ig()
     ctrl = []
-    if show_ctitle:
-        first("", led_fourchar(alive_c))
-        ctrl.append(("TEXT_OVERLAY", txt("%%%s.head_ctrl%%" % T, TITLE, 12.0, True), ig()))
-        rest()
+    own = layout[7] if (layout and len(layout) > 7) else {}
+    own_use = bool(own and own.get("use"))          # your own top lines replace the title and status (none ticked = no top lines)
+    own_on = [it for it in (own.get("items") or []) if it.get("on") and it.get("text")] if own_use else []
+    parts = btn_look.get("spart", "mfr") if btn_look else "mfr"
+    pieces = []
+    if "m" in parts:
+        pieces.append("%%%s.amp_power%% %%%s.amp_mode_s%%" % (T, T))
+    if "f" in parts:
+        pieces.append("AMP %%%s.amp_freq_line%%" % T)
+    if "r" in parts:
+        pieces.append("%%%s.rx_text%%" % T)
+    status_txt = "  ".join(pieces)
+    show_status = bool(status_txt) and not (btn_look and btn_look.get("nostatus"))
+    merged = bool(btn_look and btn_look.get("merge")) and show_ctitle and show_status      # status in the title line
+    status_row = show_status and not merged
+    if own_use:
+        # your own top lines: each its own text, size, font, colour and weight; {name} becomes the live value
+        tmap = dict((n, (v, dec)) for n, v, dec, _s, _d in TOP_TOKENS)
+        def _own_text(s):
+            def _sub(m):
+                w = m.group(1).upper()
+                for n_ in range(len(w), 0, -1):         # the longest known name, so "$RXLVLdBm" works
+                    if w[:n_] in tmap:
+                        v, dec = tmap[w[:n_]]
+                        return ("%precis=1%" if dec else "") + "%%%s.%s%%" % (T, v) + m.group(1)[n_:]
+                return m.group(0)
+            return re.sub(r"\$([A-Za-z0-9]+)", _sub, s)
+        uses_title = any("$TITLE" in it["text"].upper() for it in own_on)
+        if own_on:
+            first("" if uses_title else PRE, led_fourchar(alive_c))
+        for it in own_on:
+            sz = float(it.get("size", 12))
+            col = 0xFF000000 | int(it.get("color", "#ffffff")[1:], 16)
+            ctrl.append(("TEXT_OVERLAY", txt(_own_text(it["text"]), col, sz, bool(it.get("bold", True)), it.get("font") or lfont), ig(), 0.0495))
+            rest()
+            for _sp in range(text_rows(sz) - 1):
+                ctrl.append(("TEXT_OVERLAY", txt(" ", WHITE, 12.0, False, lfont), ig(), 0.0495))
         first("", None)
-    else:
+    elif show_ctitle:
+        first("", led_fourchar(alive_c))
+        head = "%%%s.head_ctrl%%" % T + (("  " + status_txt) if merged else "")
+        ctrl.append(("TEXT_OVERLAY", txt(head, TITLE, tsz, True, lfont), ig(), 0.0495))
+        rest()
+        for _sp in range(text_rows(tsz) - 1):
+            ctrl.append(("TEXT_OVERLAY", txt(" ", WHITE, 12.0, False, lfont), ig(), 0.0495))   # room for a big title
+        first("", None)
+    elif status_row:
         first(PRE, led_fourchar(alive_c))
-    ctrl.append(("TEXT_OVERLAY", txt("%%%s.amp_power%% %%%s.amp_mode_s%%  AMP %%%s.amp_freq_line%%  %%%s.rx_text%%"
-                                     % (T, T, T, T), GREEN, 12.0, True), ig()))
+    if status_row and not own_use:
+        ctrl.append(("TEXT_OVERLAY", txt(status_txt, GREEN, ssz, True, lfont), ig(), 0.0495))
     rest()
-    ctrl.append(("OTHER_BUTTONS", b.buttons(spec, cols, out4, btn_style, btn_text), ig(), 0.12 * rows * 4.0 / max(cols, 4)))
+    for _sp in range((text_rows(ssz) - 1 if (status_row and not own_use) else 0) + tgap):
+        ctrl.append(("TEXT_OVERLAY", txt(" ", WHITE, 12.0, False, lfont), ig(), 0.0495))      # a blank line = real spacing
+    ctrl.append(("OTHER_BUTTONS", b.buttons(spec, cols, out4, btn_style, btn_text, btn_look), ig(), 0.12 * rows * 4.0 / max(cols, 4)))
     for key, (g, cond) in leds.items():
         ctrl.append(("LED", b.led(cond, led_fourchar(g)), g))
     ctrl.append(("LED", b.led(ALIVE, led_fourchar(alive_c)), alive_c))
@@ -2088,6 +2322,12 @@ def main(argv=None):
                                           "presses there and listens for readings on all addresses")
     ap.add_argument("--bridge-web-port", type=int, default=8080,
                     help="the bridge's web port, for the HELP / SETTINGS / APPLET buttons (default 8080)")
+    ap.add_argument("--make-dat", action="store_true",
+                    help="make a container FILE (.dat) for the running program instead of changing its settings: "
+                         "the program stays open and you load the file in its Container Manager")
+    ap.add_argument("--sample", help="with --make-dat: a container you saved from the program (default: "
+                                     "'Sample Container.dat' next to this file)")
+    ap.add_argument("--out", help="with --make-dat: where to write the file (default: container_files next to this file)")
     ap.add_argument("--list-programs", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--skip-running-check", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
@@ -2127,6 +2367,9 @@ def main(argv=None):
             for x in want:
                 if alias[x] not in progs:
                     progs.append(alias[x])
+    elif a.make_dat and [pr for pr in PROG_ORDER if any(_belongs(p_, pr) for p_ in running_thetis_paths())]:
+        progs = [pr for pr in PROG_ORDER if any(_belongs(p_, pr) for p_ in running_thetis_paths())]
+        say("Running now: %s" % ", ".join(PROGRAMS[pr]["name"] for pr in progs))
     else:
         inst = installed_programs()
         if len(inst) <= 1:
@@ -2211,7 +2454,7 @@ def run_one(a, here):
         say("You can name the file yourself:  --db \"C:\\...\\database.xml\"")
         return 1
     say("%s settings: %s" % (pname(), path))
-    if not a.check and not a.skip_running_check and not wait_for_thetis_closed(a.yes, a.close_thetis):
+    if not a.check and not a.make_dat and not a.skip_running_check and not wait_for_thetis_closed(a.yes, a.close_thetis):
         return 1
 
     db = ThetisDB(path)
@@ -2383,6 +2626,13 @@ def run_one(a, here):
             lp100 = ask_yn("Do you use a Telepost LP-100A wattmeter with the bridge (adds its meters and buttons)?",
                            True if lp_def is None else lp_def, a.yes)
             ANSWERS["lp"] = lp100
+    if a.make_dat:
+        if plan:
+            say("")
+            say("%s has no KPA1500 buttons connection yet (Multi Meter I/O). Run the normal setup once with" % pname())
+            say("%s closed (Setup_Thetis_Containers.bat), then the container file can be used." % pname())
+            return 1
+        return make_container_dat(a, here, db, lib, jflav, in_guid, in4, out4, lp100, layout, meters)
     say("")
     if not ask_yn("Make these changes now? (a backup is saved first)", True, a.yes):
         say("Nothing changed.")
@@ -2478,7 +2728,7 @@ def run_one(a, here):
         todo.append((cid_k, KNOB_NAME, 228, None, knob, old_knob, 100, 520))
     if mw_on:
         todo.append((cid_m, METERS_NAME, 260, None, mwin, old_meters, 560, 100))
-    backs = {cid_c: BUTTON_STYLES.get(layout[3] if layout and len(layout) > 3 else "legacy")}
+    backs = {cid_c: ctrl_back(layout)}
     for n_, ((cd, citems), ccid) in enumerate(zip(cwins, cust_ids)):
         todo.append((ccid, CUSTOM_PREFIX + cd["name"] + " - KW4EX", max(180, 77 * cd["columns"]), None, citems,
                      [ccid] if ccid in old_custom else [], 140 + 30 * n_, 300 + 30 * n_))
@@ -2539,6 +2789,128 @@ def run_one(a, here):
     offer_thetis_restart(a.yes)
     if not CLOSED_THETIS:
         say("Next: start the bridge (start_kpa_bridge.bat) if it is not running, then start %s." % pname())
+    return 0
+
+
+DAT_HASH_SIZES = (3, 7, 17, 37, 79, 163, 331, 673, 1361, 2729)      # the sizes a .NET Dictionary grows through
+
+
+def read_container_dat(path):
+    """(root node, [(key, value)]) of a container file saved from Thetis (base64 of a gzipped .NET Dictionary)"""
+    with open(path, encoding="utf-8-sig") as f:
+        raw = f.read().strip()
+    root = decode(gzip.decompress(base64.b64decode(raw)))
+    return root, [(str(x.get("key")), str(x.get("value"))) for x in root.get("KeyValuePairs").vals]
+
+
+def write_container_dat(path, root, pairs):
+    """write the same kind of file with a new list of (key, value) rows (the sample's own header is kept)"""
+    kv = root.get("KeyValuePairs")
+    tpl = kv.vals[0]
+    new = []
+    for key, val in pairs:
+        n = copy.deepcopy(tpl)
+        n.set("key", S(key))
+        n.set("value", S(val))
+        new.append(n)
+    kv.vals = new
+    kv.arr = dict(kv.arr)
+    kv.arr["lengths"] = [len(new)]
+    root.set("Version", P(root.get("Version").t, len(new)))
+    root.set("HashSize", P(root.get("HashSize").t, next((x for x in DAT_HASH_SIZES if x >= len(new)), len(new) * 2 + 1)))
+    raw = encode(root)
+    text = base64.b64encode(gzip.compress(raw, mtime=0)).decode("ascii")
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        f.write(text)
+
+
+def sample_names(prog):
+    nm = PROGRAMS[prog]["name"] if prog else "Thetis"
+    names = ["Sample Container - %s.dat" % nm, "Sample Container %s.dat" % nm.replace("SDR-", "").replace("Thetis ", "")]
+    if not prog or prog == "thetis":
+        names.insert(0, "Sample Container.dat")
+    return names
+
+
+def find_sample(here, prog):
+    for d in (here, os.path.join(here, "container_files")):
+        for n in sample_names(prog):
+            if os.path.exists(os.path.join(d, n)):
+                return os.path.join(d, n)
+    return None
+
+
+def make_container_dat(a, here, db, lib, jflav, in_guid, in4, out4, lp100, layout, meters):
+    """The Controls window as a container FILE for the program that is running: nothing in the program's
+    settings is touched, so the program stays open. It is loaded in the program's Container Manager."""
+    say("")
+    say("Making the Controls container file for %s (it stays open; its settings are not touched)" % pname())
+    sample = a.sample or find_sample(here, PROG[0])
+    if not sample or not os.path.exists(sample):
+        say("")
+        say("I need one container saved from %s first, so the file matches this program exactly:" % pname())
+        say("  1. In %s open the Container Manager and pick any container (your KPA1500 Controls one is best)." % pname())
+        say("  2. Use its save / export button and save it as:")
+        say("       %s" % os.path.join(here, sample_names(PROG[0])[0]))
+        say("  3. Run this again.")
+        return 1
+    try:
+        root, pairs = read_container_dat(sample)
+    except Exception as e:
+        say("The sample file could not be read (%s): %s" % (os.path.basename(sample), e))
+        return 1
+    cids = [k[len("ContainerData_"):] for k, _ in pairs if k.startswith("ContainerData_")]
+    if len(cids) != 1:
+        say("The sample file must hold ONE container (it holds %d). Save just your KPA1500 Controls container." % len(cids))
+        return 1
+    cid = cids[0]
+    d = dict(pairs)
+    cont = d["ContainerData_" + cid].split("|")
+    sjson = any(k.startswith("ItemGroupSettings_2_") and v.startswith("2|") for k, v in pairs)
+    if sjson != bool(jflav):
+        say("(the sample uses the %s settings style; that style is used)" % ("newer JSON" if sjson else "older"))
+    b = Builder(lib, in_guid, in4, json_out=sjson)
+    b.natives = collect_natives(db)
+    _tele, ctrl, _knob, _mwin, _cw = build_containers(b, out4, lp100, layout, meters, None, meterswin=True,
+                                                       custom=([], [], []))
+    try:
+        w = int(cont[4])
+    except ValueError:
+        w = 308
+    h = fit_height(w, ctrl)
+    rows = container_rows(cid, cont[15] if len(cont) > 15 else CTRL_NAME, w, h, ctrl, 100, 100, len(cont))
+    cont[5] = str(h)
+    st = ctrl_back(layout)
+    cont[12] = st["back"] if st else "255.0.0.0"
+    keep = [(k, v) for k, v in pairs if not k.startswith(("ContainerData_", "MeterData_", "FormData_", "ItemGroupData_",
+                                                          "ItemGroupSettings_2_"))]
+    new = list(keep)
+    new.append(("ContainerData_" + cid, "|".join(cont)))
+    new.append(("MeterData_" + cid, d["MeterData_" + cid]))
+    if ("FormData_" + cid) in d:
+        new.append(("FormData_" + cid, d["FormData_" + cid]))
+    for k, v in rows[2:]:
+        new.append((k.replace("meterIGData_", "ItemGroupData_", 1).replace("meterIGSettings_2_", "ItemGroupSettings_2_", 1), v))
+    out = a.out or os.path.join(here, "container_files", "KPA1500 Controls - %s.dat" % pname())
+    write_container_dat(out, root, new)
+    r2, p2 = read_container_dat(out)           # check: it reads back and holds what was written
+    if [k for k, _ in p2] != [k for k, _ in new]:
+        say("Internal check failed: the file did not read back correctly. Nothing was loaded.")
+        return 1
+    say("")
+    say("Done. The container file is:")
+    say("   %s" % out)
+    say("")
+    say("Now, in %s (it can stay open, nothing is changed there until you load the file):" % pname())
+    say("  1. Open the Container Manager and make a new container (or pick the old KPA1500 Controls one).")
+    say("  2. Use its load / import button and choose the file above.")
+    say("  3. If the old KPA1500 Controls window is still there as well, close it (its X) once the new one looks right.")
+    if sys.stdin and sys.stdin.isatty() and not a.yes:
+        try:
+            input("Press Enter to close this window ")
+        except EOFError:
+            pass
     return 0
 
 
