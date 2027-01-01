@@ -1050,6 +1050,8 @@ def discover_radio(timeout, stop):
                 d = b""
             text = d.decode("ascii", "ignore")
             m = re.search(r"\bip=(\d+\.\d+\.\d+\.\d+)", text)
+            if m and re.search(r"(?i)genius|\bKPA1500", _find(text, "model") + " " + _find(text, "serial")):
+                m = None                    # 3.0n: an amplifier or tuner announcing itself is not a radio
             if m and m.group(1) not in [r[0] for r in seen]:
                 seen.append((m.group(1), _find(text, "model"), _find(text, "nickname"), _find(text, "serial")))
                 LAST_RADIOS = list(seen)

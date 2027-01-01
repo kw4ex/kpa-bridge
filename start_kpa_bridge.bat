@@ -36,10 +36,10 @@ REM  below. Separate them with spaces. Save the file, then close the bridge
 REM  window and run this file again for the change to take effect.
 REM
 REM  Connection to the amplifier and radio
-REM    --amp-ip 192.168.0.175     IP address of the KPA1500. Use  --amp-ip auto
+REM    --amp-ip 192.168.1.50      IP address of the KPA1500 (your own address). Use  --amp-ip auto
 REM                               to find it on the network at every start.
 REM                               Without this flag the address last chosen in
-REM                               the panel is used, else 192.168.0.175.
+REM                               the panel is used; if none, the bridge searches the network.
 REM    --discover                 search the network, list KPA1500s and exit.
 REM                               Run it from Command Prompt, not from here.
 REM    --discover-net 192.168.1.0/24   search this network instead of the PC's own

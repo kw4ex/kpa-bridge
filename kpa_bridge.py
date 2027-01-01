@@ -29,6 +29,16 @@ Safety rules built in
     --web-bind 0.0.0.0 (then use --web-token to require a password).
 
 Revision history
+  3.0n (2026-12-31)  FINDING THE AMPLIFIER AND THE FLEXRADIO WITHOUT KNOWING ANY ADDRESS. The installer no longer has a
+                     built-in amplifier address: it searches the network, or you type one. If nothing answers it offers the
+                     CONNECTION CHECK (8 steps: networks on this computer, same subnet, router, ping, UDP 1500, another
+                     address, Windows firewall, security software, other programs holding the amp), also in the Applet,
+                     the panel and the Start menu ("KPA Bridge connection check"), or on the command line (--diagnose).
+                     The bridge searches for the amp by itself when no address is saved. The installer also looks for the
+                     FlexRadio (--find-flex) and offers: none, search at every start, search again, type the address, help;
+                     and the Thetis question has a "none of these" answer for Flex-only stations. APPLET: a Stop bridge
+                     button (with "Also close this window"), much more readable buttons and banners for low vision.
+                     Windows self-test fixes.
   3.0j (2026-12-29)  OTHER BRIDGES ON THE NETWORK: every bridge announces itself (UDP, port 41501); if another bridge is on
                      the same amplifier the panel warns and offers Take control, Watch only or Hide. THETIS CONTROLS
                      WINDOW: a Button look designer (fonts, bold, colours, Auto text size, drag to reorder, button names,
@@ -211,6 +221,7 @@ import json
 import random
 import math
 import os
+import platform
 import re
 import shutil
 import socket
@@ -225,8 +236,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "3.0j"
-BUILD_DATE = "2026-12-29"
+VERSION = "3.0n"
+BUILD_DATE = "2026-12-31"
 
 # Flex part (v3.0): shows the KPA1500 to FlexRadio SmartSDR as a PGXL amplifier and TGXL tuner.
 # Lives in its own file; nothing happens unless --flex-emulate is given.
@@ -1200,6 +1211,502 @@ def describe_amp(f):
 
 
 # --------------------------------------------------------------------------
+# Connection check (3.0n): finds out WHY the amplifier is not answering
+# --------------------------------------------------------------------------
+DIAG_VPN_WORDS = ("vpn", "tun", "tap", "utun", "wireguard", "tailscale", "zerotier", "ppp",
+                  "hamachi", "openvpn", "anyconnect", "nordlynx", "proton", "wintun")
+DIAG_VIRT_WORDS = ("vethernet", "vmware", "virtualbox", "hyper-v", "parallels", "vbox", "docker",
+                   "wsl", "bridge100", "vmnet", "virbr", "veth", "loopback", "bluetooth")
+DIAG_SECURITY_WORDS = ("norton", "mcafee", "kaspersky", "bitdefender", "eset", "avast", "avg",
+                       "sophos", "trend micro", "f-secure", "webroot", "comodo", "zonealarm", "malwarebytes")
+
+
+def _sh(cmd, timeout=8, stdin=None):
+    """Run a command, return its text output ('' on any trouble)."""
+    try:
+        kw = {}
+        if os.name == "nt":
+            kw["creationflags"] = 0x08000000          # no console window
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, input=stdin,
+                           errors="replace", **kw)
+        return (r.stdout or "") + (r.stderr or "" if r.returncode and not r.stdout else "")
+    except Exception:
+        return ""
+
+
+def parse_ifconfig(text):
+    """macOS / BSD 'ifconfig' output -> [{name, ip, prefix}]"""
+    out, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"^(\S+?):\s+flags=", line)
+        if m:
+            cur = m.group(1)
+            continue
+        m = re.match(r"^\s+inet (\d+\.\d+\.\d+\.\d+) netmask (0x[0-9a-fA-F]+|\d+\.\d+\.\d+\.\d+)", line)
+        if m and cur:
+            nm = m.group(2)
+            try:
+                mask = int(nm, 16) if nm.lower().startswith("0x") else int(ipaddress.IPv4Address(nm))
+            except ValueError:
+                continue
+            out.append({"name": cur, "ip": m.group(1), "prefix": bin(mask).count("1")})
+    return out
+
+
+def parse_ip_addr(text):
+    """Linux 'ip -o -4 addr' output -> [{name, ip, prefix}]"""
+    out = []
+    for line in text.splitlines():
+        m = re.match(r"^\d+:\s+(\S+)\s+inet (\d+\.\d+\.\d+\.\d+)/(\d+)", line)
+        if m:
+            out.append({"name": m.group(1), "ip": m.group(2), "prefix": int(m.group(3))})
+    return out
+
+
+def parse_default_route(text):
+    """macOS 'route -n get default' or Linux 'ip route show default' -> [{name, gw}]"""
+    out = []
+    m_gw = re.search(r"gateway:\s*(\d+\.\d+\.\d+\.\d+)", text)
+    m_if = re.search(r"interface:\s*(\S+)", text)
+    if m_gw:
+        out.append({"name": m_if.group(1) if m_if else "?", "gw": m_gw.group(1)})
+    for line in text.splitlines():
+        m = re.match(r"^default via (\d+\.\d+\.\d+\.\d+) dev (\S+)", line.strip())
+        if m:
+            out.append({"name": m.group(2), "gw": m.group(1)})
+    return out
+
+
+def parse_mac_hwports(text):
+    """macOS 'networksetup -listallhardwareports' -> {device: port name}"""
+    out, port = {}, None
+    for line in text.splitlines():
+        if line.startswith("Hardware Port:"):
+            port = line.split(":", 1)[1].strip()
+        elif line.startswith("Device:") and port:
+            out[line.split(":", 1)[1].strip()] = port
+    return out
+
+
+_WIN_PS = r"""
+$ErrorActionPreference='SilentlyContinue'
+$o=@{}
+$o.ips=@(Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object {@{n=[string]$_.InterfaceAlias;ip=[string]$_.IPAddress;p=[int]$_.PrefixLength}})
+$o.routes=@(Get-NetRoute -DestinationPrefix 0.0.0.0/0 | ForEach-Object {@{n=[string]$_.InterfaceAlias;gw=[string]$_.NextHop;m=[int]$_.RouteMetric}})
+$o.ad=@(Get-NetAdapter | ForEach-Object {@{n=[string]$_.Name;d=[string]$_.InterfaceDescription;s=[string]$_.Status;t=[string]$_.PhysicalMediaType}})
+$o.fw=@(Get-NetFirewallProfile | ForEach-Object {@{n=[string]$_.Name;e=[string]$_.Enabled}})
+$o.fr=@(Get-NetFirewallRule -DisplayName '*python*','*KPA*' | Where-Object {$_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True'} | ForEach-Object {@{n=[string]$_.DisplayName;a=[string]$_.Action;p=[string]$_.Profile}})
+$o.av=@(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct | ForEach-Object {[string]$_.displayName})
+$o.pr=@(Get-CimInstance Win32_Process | Where-Object {$_.CommandLine -match 'kpa|elecraft'} | ForEach-Object {@{id=[int]$_.ProcessId;c=[string]$_.CommandLine}})
+$o | ConvertTo-Json -Depth 4 -Compress
+"""
+
+
+def _as_list(v):
+    if v is None:
+        return []
+    return v if isinstance(v, list) else [v]
+
+
+def parse_win_json(txt):
+    """Output of _WIN_PS -> inventory dict (same shape as the other systems)."""
+    try:
+        j = json.loads(txt[txt.index("{"):])
+    except (ValueError, json.JSONDecodeError):
+        return None
+    ads = {a.get("n"): a for a in _as_list(j.get("ad")) if isinstance(a, dict)}
+    ifs = []
+    for i in _as_list(j.get("ips")):
+        if not isinstance(i, dict) or not i.get("ip"):
+            continue
+        ad = ads.get(i.get("n"), {})
+        ifs.append({"name": i.get("n") or "?", "ip": i["ip"], "prefix": i.get("p"),
+                    "desc": ad.get("d") or "", "status": ad.get("s") or "",
+                    "wifi": "802.11" in (ad.get("t") or "") or "wi-fi" in (i.get("n") or "").lower()
+                            or "wireless" in (ad.get("d") or "").lower()})
+    gws = [{"name": r.get("n"), "gw": r.get("gw"), "metric": r.get("m")}
+           for r in _as_list(j.get("routes")) if isinstance(r, dict) and r.get("gw") not in (None, "", "0.0.0.0")]
+    return {"ifs": ifs, "gws": gws,
+            "fw": [f for f in _as_list(j.get("fw")) if isinstance(f, dict)],
+            "fw_rules": [f for f in _as_list(j.get("fr")) if isinstance(f, dict)],
+            "av": [str(a) for a in _as_list(j.get("av")) if a],
+            "procs": [p for p in _as_list(j.get("pr")) if isinstance(p, dict)]}
+
+
+def net_inventory():
+    """This computer's IPv4 networks, default gateway(s), firewall facts. Never raises."""
+    inv = None
+    try:
+        if os.name == "nt":
+            enc = base64.b64encode(_WIN_PS.encode("utf-16-le")).decode("ascii")
+            inv = parse_win_json(_sh(["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                                      "-EncodedCommand", enc], timeout=40))
+        else:
+            if sys.platform == "darwin":
+                ifs = parse_ifconfig(_sh(["ifconfig"]))
+                gws = parse_default_route(_sh(["route", "-n", "get", "default"]))
+                ports = parse_mac_hwports(_sh(["networksetup", "-listallhardwareports"]))
+                for i in ifs:
+                    i["desc"] = ports.get(i["name"], "")
+                    i["wifi"] = "wi-fi" in i["desc"].lower() or "airport" in i["desc"].lower()
+            else:
+                ifs = parse_ip_addr(_sh(["ip", "-o", "-4", "addr", "show"]))
+                gws = parse_default_route(_sh(["ip", "route", "show", "default"]))
+                for i in ifs:
+                    i["desc"] = ""
+                    i["wifi"] = os.path.isdir("/sys/class/net/%s/wireless" % i["name"])
+            procs = []
+            for line in _sh(["ps", "-A", "-o", "pid=,command="]).splitlines():
+                if re.search(r"kpa|elecraft", line, re.I):
+                    pid, _, cmd = line.strip().partition(" ")
+                    procs.append({"id": int(pid) if pid.isdigit() else 0, "c": cmd.strip()})
+            inv = {"ifs": ifs, "gws": gws, "fw": [], "fw_rules": [], "av": [], "procs": procs}
+    except Exception:
+        inv = None
+    if not inv or not inv["ifs"]:
+        inv = inv or {"gws": [], "fw": [], "fw_rules": [], "av": [], "procs": []}
+        inv["ifs"] = [{"name": "?", "ip": ip, "prefix": None, "desc": "", "wifi": False}
+                      for ip in local_ipv4s("") if ip]
+    for i in inv["ifs"]:
+        nm = ("%s %s" % (i.get("name", ""), i.get("desc", ""))).lower()
+        i["vpn"] = any(w in nm for w in DIAG_VPN_WORDS)
+        i["virtual"] = any(w in nm for w in DIAG_VIRT_WORDS)
+        i["apipa"] = i["ip"].startswith("169.254.")
+        i["loop"] = i["ip"].startswith("127.")
+    inv["ifs"] = [i for i in inv["ifs"] if not i["loop"]]
+    return inv
+
+
+def _ping(ip, count=2):
+    """True if the address answers an ordinary ping."""
+    if os.name == "nt":
+        cmd = ["ping", "-n", str(count), "-w", "900", ip]
+    elif sys.platform == "darwin":
+        cmd = ["ping", "-c", str(count), "-W", "900", ip]
+    else:
+        cmd = ["ping", "-c", str(count), "-W", "1", ip]
+    out = _sh(cmd, timeout=4 + count * 2)
+    if os.name == "nt":
+        return bool(re.search(r"TTL=", out, re.I))
+    return bool(re.search(r"\b[1-9]\d* (packets )?received", out)) or bool(re.search(r"ttl=", out, re.I))
+
+
+def _probe_from(src_ip, ip, port, tries=2, wait=1.0):
+    """Ask the amp '^I;' from one chosen network card. Returns the round trip in ms, or None."""
+    for _ in range(tries):
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            if src_ip:
+                s.bind((src_ip, 0))
+            s.settimeout(0.2)
+            t0 = time.time()
+            s.sendto(b"^I;", (ip, port))
+            while time.time() - t0 < wait:
+                try:
+                    data, addr = s.recvfrom(256)
+                except (socket.timeout, OSError):
+                    continue
+                if data.decode("ascii", "replace").strip().upper().startswith("^KPA1500;"):
+                    return (time.time() - t0) * 1000.0
+        except OSError:
+            pass
+        finally:
+            s.close()
+    return None
+
+
+def _same_net(ip, other, prefix):
+    try:
+        return ipaddress.ip_address(ip) in ipaddress.ip_network("%s/%s" % (other, prefix), strict=False)
+    except ValueError:
+        return False
+
+
+def diagnose(amp_ip="", port=1500, saved_ip="", progress=None, own_pid=None):
+    """Run every check. Returns {items, summary, facts}. items: dicts level/title/detail/fix.
+    level: ok | info | warn | fail.  progress(step, total, text) is called as it goes."""
+    items, F = [], {}
+    TOTAL = 8
+    own_pid = own_pid if own_pid is not None else os.getpid()
+
+    def step(n, text):
+        if progress:
+            try:
+                progress(n, TOTAL, text)
+            except Exception:
+                pass
+
+    def add(level, title, detail="", fix=""):
+        items.append({"level": level, "title": title, "detail": detail, "fix": fix})
+
+    # ---- 1. this computer's networks
+    step(1, "Looking at this computer's networks")
+    inv = net_inventory()
+    ifs = inv["ifs"]
+    real = [i for i in ifs if not i["apipa"] and not i["vpn"] and not i["virtual"]]
+    F["ifs"], F["inv"] = ifs, inv
+    if not ifs:
+        add("fail", "This computer has no network address",
+            "No IPv4 address was found on any network card.",
+            "Connect the network cable or join the Wi-Fi, wait 20 seconds, and run the check again.")
+    else:
+        for i in ifs:
+            tags = [t for t, f in (("Wi-Fi", i.get("wifi")), ("VPN", i["vpn"]), ("virtual", i["virtual"]),
+                                   ("NO ROUTER ANSWERED - self-assigned address", i["apipa"])) if f]
+            add("info", "Network card %s: %s/%s" % (i["name"], i["ip"], i["prefix"] if i["prefix"] is not None else "?"),
+                ", ".join(tags))
+        if any(i["apipa"] for i in ifs) and not real:
+            add("fail", "This computer did not get an address from the router (169.254.x.x)",
+                "A 169.254 address means the router (DHCP) did not answer.",
+                "Check the cable or Wi-Fi, restart the router, and run the check again.")
+        if len(real) > 1:
+            add("warn", "Two networks are active at once: %s" % ", ".join("%s (%s)" % (i["name"], i["ip"]) for i in real),
+                "With two active network cards, a message to the amplifier can leave by the wrong one.",
+                "Switch off the Wi-Fi if the computer is cabled (or the other way round), so only the network that "
+                "the amplifier is on stays on.")
+        vpns = [i for i in ifs if i["vpn"]]
+        if vpns:
+            add("warn", "A VPN or tunnel is active: %s" % ", ".join(i["name"] for i in vpns),
+                "A VPN can take over all network traffic and hide the local network from the bridge.",
+                "Disconnect the VPN (or set it to allow the local network), then run the check again.")
+    # ---- 2. the amplifier's address
+    step(2, "Finding the amplifier address")
+    ip = (amp_ip or "").strip()
+    src = "given"
+    if not ip and saved_ip:
+        ip, src = saved_ip.strip(), "saved"
+    F["ip_src"] = src if ip else "none"
+    found = []
+    if not ip:
+        nets = []
+        for i in real or ifs:
+            if not i["apipa"]:
+                try:
+                    nets.append(ipaddress.ip_network("%s/%s" % (i["ip"], max(24, i["prefix"] or 24)), strict=False))
+                except ValueError:
+                    pass
+        found = discover_amps(nets, port, passes=2, wait=0.8) if nets else []
+        F["found"] = found
+        if len(found) == 1:
+            ip, src = found[0]["ip"], "found"
+            add("ok", "Found the amplifier by searching: %s" % describe_amp(found[0]))
+        elif len(found) > 1:
+            add("warn", "Several KPA1500 amplifiers answered: %s" % "; ".join(describe_amp(f) for f in found),
+                "", "Choose the one you want in the panel (Settings > Amplifier).")
+            ip = found[0]["ip"]
+        else:
+            add("fail", "No amplifier address is known and none answered a search",
+                "Searched the networks above for a KPA1500.",
+                "Look up the amplifier's address on its front panel (NET menu) and type it into the check. "
+                "Make sure the amplifier is switched on (not asleep) and cabled to the same router or switch.")
+    elif src == "saved":
+        add("info", "Using the amplifier address saved in the bridge settings: %s" % ip)
+    F["ip"] = ip
+    try:
+        ipaddress.ip_address(ip) if ip else None
+    except ValueError:
+        add("fail", "'%s' is not a valid IPv4 address" % ip, "", "Type it like 192.168.1.50.")
+        ip = ""
+        F["ip"] = ""
+    if ip:
+        if ip.startswith("169.254."):
+            add("fail", "The amplifier has a self-assigned address (%s)" % ip,
+                "It did not get an address from your router, or it is set to DHCP on a network without one.",
+                "On the amplifier's NET menu, set a fixed address that fits your network (same first three numbers "
+                "as this computer), or fix the router's DHCP.")
+        if any(i["ip"] == ip for i in ifs):
+            add("fail", "The amplifier's address is the same as this computer's address (%s)" % ip,
+                "Two devices cannot share an address.", "Give the amplifier a different fixed address.")
+    # ---- 3. same network?
+    step(3, "Comparing the amplifier's network with this computer's")
+    on_same = None
+    if ip and ifs:
+        on_same = [i for i in ifs if i["prefix"] is not None and _same_net(ip, i["ip"], i["prefix"])]
+        if on_same:
+            add("ok", "The amplifier (%s) is on the same network as %s (%s)" % (ip, on_same[0]["name"], on_same[0]["ip"]))
+        elif all(i["prefix"] is None for i in ifs):
+            add("info", "Could not read this computer's network masks, so the same-network test was skipped.")
+            on_same = None
+        else:
+            mine = ", ".join("%s/%s" % (i["ip"], i["prefix"]) for i in real or ifs)
+            add("fail", "The amplifier (%s) is NOT on this computer's network (%s)" % (ip, mine),
+                "The first numbers of the two addresses differ, so a message cannot reach the amplifier directly. "
+                "This is the most common cause when ping works from nowhere and nothing is found.",
+                "On the amplifier's NET menu, set an address with the same first three numbers as this computer "
+                "(for example this computer 192.168.1.20 -> amplifier 192.168.1.50), with netmask 255.255.255.0 "
+                "and the router's address as gateway. If the amplifier must stay on another network, the router "
+                "must pass UDP port 1500 between the networks.")
+            on_same = []
+    F["on_same"] = on_same
+    # ---- 4. router / gateway
+    step(4, "Checking the router")
+    gws = inv["gws"]
+    F["gw_ok"] = None
+    if gws and real:
+        g = gws[0]["gw"]
+        F["gw_ok"] = _ping(g, 2)
+        if F["gw_ok"]:
+            add("ok", "The router (%s) answers" % g)
+        else:
+            add("warn", "The router (%s) does not answer a ping" % g,
+                "Some routers ignore ping, but it can also mean this computer is not really connected.",
+                "Open a web page to see if the internet works. If not, restart the router and the switch.")
+    elif ifs:
+        add("info", "No default router found on this computer", "Fine for a network that is only the amplifier and this computer.")
+    # ---- 5. ping and ARP
+    step(5, "Pinging the amplifier")
+    F["ping"] = F["arp"] = None
+    if ip:
+        F["ping"] = _ping(ip, 3)
+        F["arp"] = arp_lookup(ip)
+        if F["ping"]:
+            add("ok", "The amplifier answers a ping at %s" % ip, "The cable and the network path are good.")
+        else:
+            add("warn", "No answer to a ping at %s" % ip,
+                "The amplifier normally answers ping. Ping can also be blocked by a firewall or router.")
+        if F["arp"]:
+            add("info", "Something at %s has hardware address %s" % (ip, F["arp"]))
+    # ---- 6. the real test: UDP port 1500
+    step(6, "Asking the amplifier a question on UDP port %d (the real test)" % port)
+    F["udp_ms"], F["udp_by_nic"] = None, {}
+    if ip:
+        t = _probe_from("", ip, port, tries=3, wait=1.0)
+        F["udp_ms"] = t
+        if t is not None:
+            add("ok", "The KPA1500 answers on UDP port %d (%.0f ms)" % (port, t),
+                "The bridge can talk to this amplifier from this computer.")
+        else:
+            add("fail", "No answer from the KPA1500 on UDP port %d at %s" % (port, ip),
+                "Three questions were sent and nothing came back.")
+        cards = [i for i in ifs if not i["apipa"]]
+        if len(cards) > 1:
+            for i in cards:
+                F["udp_by_nic"][i["ip"]] = _probe_from(i["ip"], ip, port, tries=1, wait=0.8)
+            good = [k for k, v in F["udp_by_nic"].items() if v is not None]
+            if t is None and good:
+                add("fail", "The amplifier answers only when asking from %s" % ", ".join(good),
+                    "This computer sends its messages out of a different network card by default.",
+                    "Turn off the other network cards (Wi-Fi, VPN, virtual adapters) so the right one is used.")
+    # ---- 7. is it somewhere else?
+    step(7, "Looking for the amplifier at another address")
+    elsewhere = []
+    if ip and F["udp_ms"] is None and (real or ifs):
+        nets = []
+        for i in real or ifs:
+            if not i["apipa"]:
+                try:
+                    nets.append(ipaddress.ip_network("%s/%s" % (i["ip"], max(24, i["prefix"] or 24)), strict=False))
+                except ValueError:
+                    pass
+        elsewhere = [f for f in (discover_amps(nets, port, passes=2, wait=0.8) if nets else []) if f["ip"] != ip]
+        if elsewhere:
+            add("fail", "A KPA1500 answers at a DIFFERENT address: %s" % "; ".join(describe_amp(f) for f in elsewhere),
+                "The address you are using is wrong, or the amplifier's address changed (DHCP).",
+                "Use the address that answered: in the panel press Settings > Amplifier > Find amplifier. "
+                "To stop it changing, give the amplifier a fixed address on its NET menu, or a reserved address in the router.")
+        else:
+            add("info", "No KPA1500 answered anywhere on this computer's networks")
+    F["elsewhere"] = elsewhere
+    # ---- 8. firewall, security software and other programs
+    step(8, "Checking firewall, security software and other programs")
+    if os.name == "nt":
+        profs = inv.get("fw") or []
+        on = [p.get("n") for p in profs if str(p.get("e")).lower() in ("true", "1")]
+        if profs:
+            add("info", "Windows Firewall is on for: %s" % (", ".join(on) if on else "no network type"),
+                "Windows normally lets the amplifier's reply back in, because this computer asked first.")
+        blocks = [r for r in inv.get("fw_rules", []) if str(r.get("a")).lower() in ("block", "2")]
+        if blocks:
+            add("warn", "Windows Firewall has Block rules for Python or KPA: %s" % "; ".join(r.get("n", "?") for r in blocks),
+                "", "Open Windows Security > Firewall > Allow an app, and allow Python on Private networks "
+                    "(or delete the Block rule).")
+        sec = [a for a in inv.get("av", []) if any(w in a.lower() for w in DIAG_SECURITY_WORDS)]
+        if sec:
+            add("warn", "Security software with its own firewall is installed: %s" % ", ".join(sec),
+                "These programs often block UDP that Windows itself would allow.",
+                "Open its firewall settings and allow Python (python.exe / pythonw.exe) on the local network, "
+                "or switch its firewall off for 30 seconds as a test.")
+    others = [p for p in inv.get("procs", []) if p.get("id") != own_pid and "diagnose" not in (p.get("c") or "")
+              and "Install_KPA" not in (p.get("c") or "")]
+    me_bridge = [p for p in others if re.search(r"kpa_bridge\.py|kpa1500_(thetis|sdr)_bridge|kpa1500.*bridge", p.get("c") or "", re.I)]
+    other_apps = [p for p in others if p not in me_bridge and re.search(r"elecraft|kpa1500", p.get("c") or "", re.I)]
+    if me_bridge:
+        add("info", "A KPA bridge program is running on this computer",
+            "; ".join((p.get("c") or "")[:90] for p in me_bridge[:3]))
+    if other_apps:
+        add("warn", "Another amplifier program may be running: %s" % "; ".join((p.get("c") or "")[:70] for p in other_apps[:3]),
+            "Two programs talking to the amplifier at once can confuse it.", "Close it and run the check again.")
+    F["blocks"], F["sec"] = bool(blocks) if os.name == "nt" else False, (sec if os.name == "nt" else [])
+    # ---- judging
+    summary = []
+    udp = F["udp_ms"] is not None
+    if udp:
+        summary.append("GOOD NEWS: the amplifier answers at %s. The network path from this computer is fine." % ip)
+        summary.append("If the bridge still says 'amplifier not found', it is using a different address (check "
+                       "Settings > Amplifier), or another program/bridge is holding the amplifier. Close other "
+                       "KPA programs and press Find amplifier.")
+    elif not ifs:
+        summary.append("This computer has no network connection. Fix that first (cable or Wi-Fi).")
+    elif not ip:
+        summary.append("No amplifier was found and no address was given. Most likely: the amplifier is off or asleep, "
+                       "not cabled to the same router/switch, or on another network. Type its address from the NET menu.")
+    elif elsewhere:
+        summary.append("The amplifier is at %s, not at %s. Use the address that answered." % (elsewhere[0]["ip"], ip))
+    elif on_same == []:
+        summary.append("The amplifier's address is on a different network from this computer. Change its address on the "
+                       "NET menu so the first three numbers match this computer (or fix the router).")
+    elif F["ping"] and not udp:
+        summary.append("The amplifier is reachable (ping works) but does not answer on UDP port %d. Most likely causes, "
+                       "in order:" % port)
+        summary.append("  1. Security software or a firewall on this computer blocks Python (allow it, or switch the "
+                       "firewall off for 30 seconds to test).")
+        summary.append("  2. Another program or bridge is using the amplifier. Close the Elecraft utility and other bridges.")
+        summary.append("  3. A switch or router between them drops UDP (some 'smart' or Wi-Fi extenders do). "
+                       "Try a direct cable or a plain switch.")
+        summary.append("  4. The amplifier firmware is old: the bridge needs 01.84 or newer. Power-cycle the amplifier too.")
+    elif F["arp"] and not F["ping"]:
+        summary.append("Something is at %s (hardware address %s) but it does not answer like a KPA1500. Another device "
+                       "may be using the same address. Unplug the amplifier's cable: if the address still answers, it is "
+                       "another device." % (ip, F["arp"]))
+    elif F["gw_ok"] is False:
+        summary.append("This computer cannot even reach its own router. The problem is the network connection here "
+                       "(cable, Wi-Fi, switch), not the bridge.")
+    else:
+        summary.append("Nothing answers at %s: not ping, not UDP port %d. Most likely: the address is wrong, the "
+                       "amplifier is off or asleep, or a cable/switch is bad." % (ip, port))
+        if any(i.get("wifi") for i in ifs):
+            summary.append("This computer is on Wi-Fi. A router's 'guest network' or 'client isolation' keeps Wi-Fi "
+                           "devices from seeing cabled ones. Try a network cable to the same router.")
+        summary.append("Check the link lights on the amplifier's network socket and on the switch/router port.")
+    return {"items": items, "summary": summary, "facts": {k: v for k, v in F.items() if k not in ("inv", "ifs")},
+            "ip": ip, "ok": udp}
+
+
+def render_diag_text(res, extra_header=""):
+    lines = ["KPA Bridge - amplifier connection check", "Version %s   %s   %s %s" % (
+        VERSION, time.strftime("%Y-%m-%d %H:%M"), platform.system(), platform.release()),
+        "Computer: %s" % socket.gethostname(), "Amplifier address tested: %s" % (res.get("ip") or "(none)")]
+    if extra_header:
+        lines.append(extra_header)
+    lines.append("=" * 70)
+    tag = {"ok": "[ OK ]", "info": "[ .. ]", "warn": "[WARN]", "fail": "[FAIL]"}
+    for it in res["items"]:
+        lines.append("%s %s" % (tag.get(it["level"], "[ .. ]"), it["title"]))
+        if it.get("detail"):
+            lines.append("       %s" % it["detail"])
+        if it.get("fix"):
+            lines.append("       WHAT TO DO: %s" % it["fix"])
+    lines.append("=" * 70)
+    lines.append("RESULT: %s" % ("THE AMPLIFIER ANSWERS" if res.get("ok") else "THE AMPLIFIER DOES NOT ANSWER"))
+    lines.extend(res["summary"])
+    lines.append("")
+    lines.append("Other things worth trying: restart the amplifier, the switch and the router (in that order, "
+                 "wait 1 minute); use a different cable or port; give the amplifier a fixed address that is outside "
+                 "the router's automatic (DHCP) range.")
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------
 # KPA1500 over UDP
 # --------------------------------------------------------------------------
 class Amp:
@@ -2057,11 +2564,20 @@ APPLET_PROC = [None]
 
 
 KNOB_PROC = [None]
+DIAG_PROC = [None]
 
 
 def applet_window_open(holder=None):
     p = (holder or APPLET_PROC)[0]
     return bool(p and p.poll() is None)
+
+
+def quit_wants_applet_closed(params):
+    """Stop button in the Applet: 'close_applet' says whether the Applet window closes with the bridge
+    (default yes; the panel's Quit button sends nothing)."""
+    if isinstance(params, dict) and "close_applet" in params:
+        return bool(params.get("close_applet"))
+    return True
 
 
 def close_applet_window(holder=None):
@@ -2075,6 +2591,10 @@ def close_applet_window(holder=None):
         if os.name == "nt":
             subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True, timeout=15,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            try:
+                p.terminate()                      # 3.0n: belt and braces if taskkill could not find it
+            except OSError:
+                pass
         else:
             p.terminate()
     except (OSError, subprocess.SubprocessError):
@@ -2209,12 +2729,80 @@ refresh();setInterval(refresh,1000);
 '''
 
 
+DIAG_HTML = r'''<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Amplifier connection check - KPA Bridge</title>
+<style>
+:root{--bg:#10141a;--panel:#1a212b;--text:#e6edf3;--dim:#9fb0c3;--acc:#3aa0ff;--ok:#2fbf71;--warn:#f2b134;--bad:#ef4f4f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:17px/1.45 "Segoe UI",system-ui,sans-serif;padding:14px;max-width:62rem}
+h1{font-size:1.4rem;margin:0 0 8px}
+.card{background:var(--panel);border-radius:10px;padding:12px 14px;margin:0 0 12px}
+.dim{color:var(--dim);font-size:.9rem}
+button{font:inherit;padding:.45em 1em;border-radius:8px;border:1px solid #3a4658;background:#243044;color:var(--text);cursor:pointer}
+button.go{background:var(--acc);color:#001;border-color:var(--acc);font-weight:700}
+button:disabled{opacity:.5;cursor:wait}
+input{font:inherit;padding:.35em .6em;border-radius:6px;border:1px solid #3a4658;background:#0d1117;color:var(--text);width:11em}
+.bar{height:16px;border-radius:8px;background:#0d1117;overflow:hidden;margin:8px 0}
+.bar i{display:block;height:100%;width:0;background:var(--acc);transition:width .3s}
+.it{border-left:6px solid var(--dim);padding:6px 10px;margin:6px 0;background:#141b24;border-radius:0 8px 8px 0}
+.it.ok{border-color:var(--ok)}.it.warn{border-color:var(--warn)}.it.fail{border-color:var(--bad)}
+.it b{display:block}.it .fx{color:#ffd98a;margin-top:2px}
+#sum{border:3px solid var(--acc);display:none;white-space:pre-wrap}
+#sum.ok{border-color:var(--ok)}#sum.fail{border-color:var(--bad)}
+textarea{width:100%;height:9em;background:#0d1117;color:var(--text);border:1px solid #3a4658;border-radius:6px;font:13px/1.3 Consolas,monospace}
+</style></head><body>
+<h1>Amplifier connection check</h1>
+<div class="card">
+ <div>This tests the network path between this computer and the KPA1500 and tells you in plain words what is wrong. It changes nothing and takes about 30 seconds.</div>
+ <p><label>Amplifier address (leave empty to search) <input id="ip" placeholder="e.g. 192.168.1.50" autocomplete="off"></label>
+ <button class="go" id="run">Run the check</button></p>
+ <div class="bar"><i id="pb"></i></div><div id="st" class="dim">Not run yet.</div>
+</div>
+<div id="sum" class="card"></div>
+<div id="res"></div>
+<div class="card" id="rep" style="display:none"><b>Report to send to someone for help</b>
+ <p><button id="copy">Copy the report</button> <span id="cm" class="dim"></span></p>
+ <textarea id="txt" readonly></textarea></div>
+<div class="dim">KPA Bridge __VERSION__ - design and on-air testing by KW4EX. No warranty, use at your own risk.</div>
+<script>
+const T=new URLSearchParams(location.search).get('t');const Q=T?('&t='+encodeURIComponent(T)):'';
+const $=id=>document.getElementById(id);let timer=null;
+function show(d){
+ $('pb').style.width=(d.total?Math.round(100*d.step/d.total):0)+'%';
+ $('st').textContent=d.running?('Step '+d.step+' of '+d.total+': '+d.msg):(d.res?'Finished.':'Not run yet.');
+ $('run').disabled=!!d.running;
+ if(d.ip&&!$('ip').value)$('ip').value=d.ip;
+ if(d.running)return;
+ if(timer){clearInterval(timer);timer=null;}
+ if(!d.res)return;
+ const r=d.res,box=$('res');box.textContent='';
+ const s=$('sum');s.style.display='block';s.className='card '+(r.ok?'ok':'fail');
+ s.textContent=(r.ok?'THE AMPLIFIER ANSWERS\n':'THE AMPLIFIER DOES NOT ANSWER\n')+r.summary.join('\n');
+ r.items.forEach(it=>{const e=document.createElement('div');e.className='it '+it.level;
+  const b=document.createElement('b');b.textContent=({ok:'OK  ',warn:'WARNING  ',fail:'PROBLEM  ',info:''}[it.level]||'')+it.title;e.appendChild(b);
+  if(it.detail){const x=document.createElement('div');x.textContent=it.detail;e.appendChild(x);}
+  if(it.fix){const x=document.createElement('div');x.className='fx';x.textContent='What to do: '+it.fix;e.appendChild(x);}
+  box.appendChild(e);});
+ $('rep').style.display='block';$('txt').value=d.text||'';
+}
+async function poll(){try{const r=await fetch('/api/diag?x=1'+Q);show(await r.json());}catch(e){$('st').textContent='The bridge is not answering.';}}
+$('run').onclick=async()=>{$('run').disabled=true;$('sum').style.display='none';$('res').textContent='';$('rep').style.display='none';
+ try{const r=await fetch('/api/diag?run=1&ip='+encodeURIComponent($('ip').value.trim())+Q);show(await r.json());}catch(e){}
+ if(!timer)timer=setInterval(poll,700);};
+$('copy').onclick=async()=>{const t=$('txt');t.select();try{await navigator.clipboard.writeText(t.value);$('cm').textContent='Copied.';}catch(e){document.execCommand('copy');$('cm').textContent='Copied.';}};
+poll();
+</script></body></html>
+'''
+
+
 APPLET_HTML = r'''<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>KPA1500 Applet</title>
 <style>
-:root{--bg:#10141a;--panel:#1a212b;--text:#e6edf3;--dim:#8b98a8;--accent:#3aa0ff;--ok:#2fbf71;--warn:#f2b134;--bad:#ef4f4f;--meter:#2fbf71;
+:root{--bg:#10141a;--panel:#1a212b;--text:#f2f6fa;--dim:#bcc8d6;--accent:#4db0ff;--ok:#3fd17f;--warn:#f2b134;--bad:#ff5a5a;--meter:#3fd17f;
  --font:14px;--cols:2;--radius:8px;--gap:8px;--bar:16px}
 *{box-sizing:border-box}
 html,body{margin:0;background:var(--bg);color:var(--text)}
@@ -2225,19 +2813,25 @@ body{font-family:"Segoe UI",system-ui,-apple-system,sans-serif;font-size:var(--f
 .hdr{display:flex;align-items:center;gap:6px;flex-wrap:wrap;background:var(--panel);border-radius:var(--radius);padding:6px calc(var(--gap) + 2px)}
 .hdr .t{font-weight:700;font-size:1.15em;min-width:4em}
 .hdr .sp{flex:1}
-.vr{color:var(--dim);font-size:.72em;margin-left:-2px}
+.vr{color:var(--dim);font-size:.85em;margin-left:-2px}
 .hf{font-weight:700;font-size:1.15em;color:var(--accent);font-variant-numeric:tabular-nums}
 .hb{padding:.2em .7em !important;width:auto !important}
 .nocap .sec>h2{display:none}
-.badge{display:inline-flex;align-items:center;gap:4px;border-radius:99px;padding:1px 7px;font-size:.72em;white-space:nowrap;background:rgba(127,127,127,.18)}
+.badge{display:inline-flex;align-items:center;gap:4px;border-radius:99px;padding:2px 9px;font-size:.85em;white-space:nowrap;background:rgba(127,127,127,.18)}
 .dot{width:.7em;height:.7em;border-radius:50%;background:var(--bad);display:inline-block}
 .dot.on{background:var(--ok)}
-.ib{border:0;background:transparent;color:var(--dim);cursor:pointer;font-size:.95em;padding:2px 4px;border-radius:6px}
-.ib:hover{background:rgba(127,127,127,.2);color:var(--text)}
+.ib{border:2px solid #e6edf3;background:#2b3a52;color:#fff;cursor:pointer;font-size:1em;font-weight:700;padding:.3em .8em;border-radius:8px;text-decoration:none;line-height:1.3}
+.ib:hover{background:#3aa0ff;color:#000;border-color:#3aa0ff}
+.ib:focus-visible{outline:3px solid #ffe000;outline-offset:2px}
+.ban .ib{margin:3px 4px 3px 0}
+.ban.warn .ib{background:#000;color:#fff;border-color:#000}
+.ban.warn .ib:hover{background:#fff;color:#000;border-color:#000}
+.ban.bad .ib{background:#fff;color:#7a0010;border-color:#fff}
+.ban.bad .ib:hover{background:#ffe000;color:#000;border-color:#ffe000}
 .big{font-size:1.5em;font-weight:700;color:var(--accent)}
 .sub{color:var(--dim);font-size:.9em}
 .ban{border-radius:calc(var(--radius) - 2px);padding:5px 9px;font-weight:700;margin-top:6px;display:none}
-.ban.bad{background:var(--bad);color:#fff}.ban.warn{background:var(--warn);color:#000}
+.ban.bad{background:#b3001b;color:#fff}.ban.warn{background:var(--warn);color:#000}
 .ban.show{display:block}
 #bFollow{display:block;min-height:1.5em;background:transparent;color:var(--dim);font-weight:400}
 #bFollow.warn{background:var(--warn);color:#000;font-weight:700}
@@ -2282,7 +2876,11 @@ body.stale #app>*{opacity:.45}
   <span class="badge" id="bMode">--</span>
   <button class="ib" id="bSkin" title="Change how this window looks">&#9998; Look</button>
   <a class="ib" href="/" target="_blank" rel="noopener" title="Open the full bridge panel" style="text-decoration:none">Panel</a>
+  <button class="ib" id="bStop" title="Stop the bridge program (the amplifier is not changed)">&#9632; Stop bridge</button>
  </div>
+ <div class="ban warn" id="bStopAsk" style="display:none">Stop the bridge program? The amplifier is not changed.
+  <label style="margin:0 8px;white-space:nowrap"><input type="checkbox" id="cStopClose" style="width:1.2em;height:1.2em;vertical-align:middle"> Also close this window</label>
+  <button class="ib" id="bStopYes">Yes, stop the bridge</button> <button class="ib" id="bStopNo">No, keep it running</button></div>
  <div id="bans">
   <div class="ban" id="bFollow">Amp frequency: ---</div>
   <div class="ban bad" id="bFault"></div>
@@ -2290,7 +2888,7 @@ body.stale #app>*{opacity:.45}
   <div class="ban warn" id="bDrive"></div>
   <div class="ban warn" id="bPort"></div>
   <div class="ban warn" id="bTake"></div>
-  <div class="ban warn" id="bAmpDown"><span id="tAmpDown"></span> <button class="ib" id="bAmpFind" title="Search the network for the amplifier">Find amplifier</button></div>
+  <div class="ban warn" id="bAmpDown"><span id="tAmpDown"></span> <button class="ib" id="bAmpFind" title="Search the network for the amplifier">Find amplifier</button> <button class="ib" id="bAmpDiag" title="Find out why the amplifier does not answer">Connection check</button></div>
   <div class="ban warn" id="bPeer"><span id="tPeer"></span> <span id="pPeerBtns"></span></div>
   <div class="ban bad" id="bDown">BRIDGE NOT RUNNING - data frozen</div>
  </div>
@@ -2380,6 +2978,18 @@ BUTTONS.forEach(b=>{
 });
 function toast(t){const e=$('toast');e.textContent=t;e.style.display='block';clearTimeout(toast.h);toast.h=setTimeout(()=>e.style.display='none',/^Refused|Could not|not /i.test(t)?9000:2500);}
 let amp_busy=false;
+$('bAmpDiag').onclick=()=>post('open_diag');
+(function(){let v='1';try{v=localStorage.getItem('kpaStopClose')||'1'}catch(e){}$('cStopClose').checked=(v==='1');})();
+$('bStop').onclick=()=>{$('bStopAsk').style.display='block';};
+$('bStopNo').onclick=()=>{$('bStopAsk').style.display='none';};
+$('cStopClose').onchange=()=>{try{localStorage.setItem('kpaStopClose',$('cStopClose').checked?'1':'0')}catch(e){}};
+$('bStopYes').onclick=async()=>{
+ const close=$('cStopClose').checked;$('bStopYes').disabled=true;$('bStopYes').textContent='Stopping ...';
+ const j=await post('quit_bridge',{close_applet:close});
+ toast((j&&j.message)||'The bridge is closing');
+ if(j&&j.ok){$('bStopAsk').textContent=close?'The bridge is stopping and this window will close.':'The bridge is stopping. You can close this window.';if(close){try{setTimeout(()=>window.close(),1500)}catch(e){}}}
+ else{$('bStopYes').disabled=false;$('bStopYes').textContent='Yes, stop the bridge';}
+};
 $('bAmpFind').onclick=async()=>{
  if(amp_busy)return;amp_busy=true;$('bAmpFind').disabled=true;$('tAmpDown').textContent='Searching the network for the amplifier (about 15 seconds) ...';
  const j=await post('amp_find');
@@ -2878,6 +3488,7 @@ class Bridge:
         self.peer = PeerLink(self)
         self.found_amps = []
         self.finding = False
+        self.diag = {"running": False, "step": 0, "total": 8, "msg": "", "res": None, "text": "", "ip": ""}
         self._t0 = time.time()
         self._hinted = False
         self.lp = None
@@ -4388,7 +4999,8 @@ class Bridge:
             self.tune_watchdog()
             if i % 10 == 0:
                 self.knob_watchdog()
-            if not self.amp_ok and not self._hinted and time.time() - self._t0 > 8:
+            if not self.amp_ok and not self._hinted and time.time() - self._t0 > 8 \
+                    and self.amp_ip_source != "default":
                 self._hinted = True
                 self.log("No answer from the amplifier at %s. Press D to search the network, "
                          "or start with --amp-ip auto." % self.amp.addr[0])
@@ -4701,7 +5313,7 @@ class Bridge:
             except ValueError:
                 good = False
             if not good:
-                return False, "Not a usable local network address (use something like 192.168.0.175)"
+                return False, "Not a usable local network address (use something like 192.168.1.50)"
             if self.transmitting() or self.tune_active:
                 return False, "Refused: transmitting - the amplifier address cannot change under RF"
             self.set_amp_ip(ip)
@@ -4971,6 +5583,13 @@ class Bridge:
                 port = self.web.server_address[1] if self.web else self.a.web_port
                 ok, msg = open_applet_window("http://%s:%d/knob" % (host, port), 760, 860, self.log, on_top=True,
                                              holder=KNOB_PROC, name="Knob", title="FlexControl knob - KPA Bridge")
+        elif name == "open_diag":
+            host = self.a.web_bind
+            if host in ("0.0.0.0", "", "localhost"):
+                host = "127.0.0.1"
+            port = self.web.server_address[1] if self.web else self.a.web_port
+            ok, msg = open_applet_window("http://%s:%d/diag" % (host, port), 900, 820, self.log, on_top=False,
+                                         holder=DIAG_PROC, name="Check", title="Amplifier connection check - KPA Bridge")
         elif name == "open_help":
             self.open_help()
             ok, msg = True, "Opening the help"
@@ -5235,7 +5854,8 @@ class Bridge:
             else:
                 ok, msg = open_applet_window(self.applet_url(), sk["width"], sk["height"], self.log, on_top=True)
         elif name == "quit_bridge":
-            self.log("Quit requested (panel or a newer copy of the bridge)")
+            self.log("Quit requested (panel, Applet or a newer copy of the bridge)")
+            self.quit_close_applet = quit_wants_applet_closed(params)
             threading.Timer(0.5, lambda: setattr(self, "quit", True)).start()
             ok, msg = True, "The bridge is closing"
         elif name == "restart_bridge":
@@ -5605,14 +6225,74 @@ class Bridge:
         self.log("Now talking to the amplifier at %s:%d" % self.amp.addr)
         if save:
             self.save_setting("amp_ip", ip)
+            if self.amp_ip_source == "default":
+                self.amp_ip_source = "saved"
 
     def find_amps(self):
         """Search the network. Returns (found list, text describing what was searched)."""
-        nets = discovery_networks(self.a.discover_net, self.amp.addr[0])
+        hint = self.amp.addr[0] if self.amp_ip_source != "default" else ""   # 3.0n: never search a made-up address
+        nets = discovery_networks(self.a.discover_net, hint)
         n_addr = sum(max(0, n.num_addresses - 2) for n in nets)
         found = discover_amps(nets, self.amp.addr[1])
         self.found_amps = found
         return found, "%d addresses on %s" % (n_addr, ", ".join(str(n) for n in nets))
+
+    def auto_find_loop(self):
+        """3.0n: nothing saved and no --amp-ip: search the network at start, then every
+        45 s (up to 12 times) until one amplifier is found. Several found: wait for a choice."""
+        self.log("No amplifier address is saved yet: searching this computer's networks for the KPA1500 ...")
+        for attempt in range(12):
+            if self.stop.is_set() or self.amp_ip_source != "default" or self.amp_ok:
+                return
+            if not self.finding and not self.transmitting() and not self.tune_active:
+                self.finding = True
+                try:
+                    found, searched = self.find_amps()
+                except ValueError as e:
+                    found, searched = [], str(e)
+                finally:
+                    self.finding = False
+                if len(found) == 1:
+                    self.set_amp_ip(found[0]["ip"])
+                    self.amp_ip_source = "saved"
+                    self.log("Found the KPA1500 at %s and saved the address." % describe_amp(found[0]))
+                    return
+                if len(found) > 1:
+                    self.log("Several KPA1500 amplifiers answered: %s. Choose one in Settings > Amplifier."
+                             % "; ".join(describe_amp(f) for f in found))
+                    return
+                if attempt == 0:
+                    self.log("No KPA1500 answered (%s). Check it is switched on and cabled to this network. "
+                             "The search repeats every 45 s; or type its address in Settings > Amplifier." % searched)
+            self.stop.wait(45)
+
+    def diag_start(self, ip=""):
+        """Start the connection check in the background (3.0n)."""
+        d = self.diag
+        if d["running"]:
+            return False
+        d.update({"running": True, "step": 0, "msg": "Starting", "res": None, "text": ""})
+        ip = (ip or "").strip()
+        known = self.amp.addr[0] if self.amp_ip_source != "default" else ""
+
+        def _prog(n, total, text):
+            d["step"], d["total"], d["msg"] = n, total, text
+
+        def _go():
+            try:
+                res = diagnose(ip, self.amp.addr[1], known if not ip else "", progress=_prog)
+                d["res"], d["text"] = res, render_diag_text(res)
+                d["ip"] = res.get("ip") or ""
+                self.log("Connection check finished: %s" % ("the amplifier answers" if res["ok"] else
+                                                          "the amplifier does NOT answer - " + (res["summary"][0] if res["summary"] else "")))
+            except Exception as e:
+                d["res"] = {"items": [{"level": "fail", "title": "The check itself failed: %s" % e, "detail": "", "fix": ""}],
+                            "summary": ["The check could not run."], "ok": False, "ip": ip}
+                d["text"] = render_diag_text(d["res"])
+            finally:
+                d["running"] = False
+        threading.Thread(target=_go, daemon=True, name="conn-check").start()
+        return True
 
     def startup_discovery(self):
         """--amp-ip auto: use the known address if it answers, otherwise search."""
@@ -6169,6 +6849,17 @@ class Bridge:
                         "__KNOB_CATALOG__", json.dumps({"events": KNOB_EVENTS, "actions": [a[:3] for a in KNOB_ACTIONS],
                                                         "modes": {k: v[0] for k, v in KNOB_MODES.items()},
                                                         "defaults": KNOB_DEFAULT_TABLE})), "text/html; charset=utf-8")
+                elif path == "/diag":
+                    self._send(200, DIAG_HTML.replace("__VERSION__", VERSION), "text/html; charset=utf-8")
+                elif path == "/api/diag":
+                    if not self._auth():
+                        return self._send(403, '{"error":"token required"}')
+                    q = parse_qs(urlparse(self.path).query)
+                    if q.get("run", [""])[0] == "1":
+                        bridge.diag_start(q.get("ip", [""])[0][:64])
+                    d = dict(bridge.diag)
+                    d["ip"] = d.get("ip") or (bridge.amp.addr[0] if bridge.amp_ip_source != "default" else "")
+                    self._send(200, json.dumps(d))
                 elif path == "/applet":
                     self._send(200, APPLET_HTML.replace("__VERSION__", VERSION), "text/html; charset=utf-8")
                 elif path == "/api/ports":
@@ -6320,6 +7011,8 @@ class Bridge:
         self.start_mmio()
         if (self.a.amp_ip or "").lower() == "auto":
             self.startup_discovery()
+        elif self.amp_ip_source == "default":          # 3.0n: no address chosen yet - look for the amp ourselves
+            threading.Thread(target=self.auto_find_loop, daemon=True, name="amp-autofind").start()
         if flexemu and flexemu.wanted(self.a):
             try:
                 self.flex = flexemu.FlexEmulation(self, self.a, log=self.log)
@@ -6373,8 +7066,10 @@ class Bridge:
                     sys.stdout.flush()
             print("\nStopping.")
             self.stop.set()
-            close_applet_window()
+            if getattr(self, "quit_close_applet", True):
+                close_applet_window()
             close_applet_window(KNOB_PROC)
+            close_applet_window(DIAG_PROC)
             if self.cat_link:
                 self.cat_link.close()
             if self.lp:
@@ -6387,6 +7082,7 @@ class Bridge:
             self.stop.set()
             close_applet_window()
             close_applet_window(KNOB_PROC)
+            close_applet_window(DIAG_PROC)
             if self.lp:
                 self.lp.stop.set()
             if self.knob:
@@ -6633,7 +7329,7 @@ def help_sections():
     S.append(("requirements", "2. What you need", [
         _TABLE(["Item", "Needed", "Notes"], [
             ["Amplifier", "Elecraft KPA1500 on your network",
-             "Fixed IP address (default used here: 192.168.0.175). Firmware 01.84 or newer, "
+             "Fixed IP address (the bridge finds it on its own, or you type it in Settings > Amplifier). Firmware 01.84 or newer, "
              "which adds the UDP interface the bridge uses."],
             ["Radio software", "Thetis 2.10.3.12 or newer (2.10.3.15 recommended), or NereusSDR",
              "TCI server switched on (both programs). NereusSDR also needs TCP/IP CAT, see {sec:nereus}. The ready-made Thetis windows need 2.10.3.12+ (macro buttons, "
@@ -6673,9 +7369,11 @@ def help_sections():
             "If Windows asks about the firewall, allow Python on **Private** networks.",
             "**Run it for real:** double-click `start_kpa_bridge.bat`, then open "
             "http://127.0.0.1:8080 in a browser."),
-        _P("If your amplifier is not at 192.168.0.175, open `start_kpa_bridge.bat` in Notepad "
-           "and add `--amp-ip 192.168.0.xxx` to the BRIDGE_FLAGS line (see Customizing). Not sure of the "
-           "address? Use `--amp-ip auto`, or see Finding the amplifier on the network."),
+        _P("**Amplifier address.** There is no built-in address. If none is saved, the bridge searches this computer's "
+           "networks for the KPA1500 when it starts (and again every 45 seconds) and saves the address it finds. "
+           "If it cannot find it, open the panel > Settings > Amplifier and press **Find amplifier**, or type the "
+           "address (from the amplifier's NET menu). You can also add `--amp-ip 192.168.x.x` to the BRIDGE_FLAGS "
+           "line in `start_kpa_bridge.bat` (see Customizing)."),
         _NOTE("Only one bridge can run at a time (the amplifier and the knob allow one user). The older "
               "The older bridges (`kpa1500_thetis_bridge.py`, `kpa1500_sdr_bridge.py`, the KPA1500 SmartSDR Bridge) can stay on the disk, but this bridge closes one that is running when it starts."),
     ]))
@@ -6685,8 +7383,9 @@ def help_sections():
             "already running, it asks **Stop it now? Y or N**: Y stops it, N leaves it running. So the same shortcut "
             "starts and stops, and you never get two copies or leftover windows.",
             "That window is minimized by default: look for **KPA Bridge** on the taskbar.",
-            "**Stop it cleanly:** double-click `Stop_Bridge.bat`, or in the Applet click **Look**, scroll to "
-            "**Bridge** and press **Quit bridge**, or press **Q** in the bridge window. All of these close the "
+            "**Stop it cleanly:** in the Applet press **Stop bridge** (it asks first, and a tick box **Also close this "
+            "window** decides whether the Applet closes too; your choice is remembered), or double-click `Stop_Bridge.bat`, "
+            "or in the Applet click **Look**, scroll to **Bridge** and press **Quit bridge**, or press **Q** in the bridge window. All of these close the "
             "bridge, its window and the Applet window. Ctrl+C also works.",
             "`Open_Applet.bat` opens the Applet window again if you closed it.",
             "**Start with Windows**, or **start Thetis and the bridge together**: the notes at "
@@ -6713,6 +7412,40 @@ def help_sections():
         _NOTE("The amplifier must be on and on the same network, and Windows Firewall must allow "
               "Python on Private networks. A sleeping amplifier may not answer. The amplifier address "
               "cannot be changed while the radio or amplifier is transmitting."),
+    ]))
+    S.append(("ampcheck", "If the amplifier is not found: the connection check (3.0n)", [
+        _P("Ping working is not enough. The bridge talks to the amplifier on **UDP port 1500**, and a firewall, "
+           "router, Wi-Fi setting, VPN or another program can block that while ping still works. The **connection "
+           "check** tests each link in turn and says in plain words what is wrong and what to do. It changes nothing "
+           "and takes about 30 seconds."),
+        _UL("**From the panel or the Applet:** press **Connection check** (in the red 'amplifier not found' message, or "
+            "Settings > Amplifier). It opens a window with a progress bar, the result for each test, a summary, and a "
+            "**Copy the report** button.",
+            "**Windows, bridge not running:** Start menu > **KPA Bridge connection check** (or double-click "
+            "`KPA_Network_Check.bat` in the install folder). The report opens in Notepad and is saved as "
+            "`kpa_connection_check.txt`.",
+            "**Mac and Linux:** double-click **Check KPA Bridge Connection** in the install folder (the report opens in "
+            "TextEdit), or run `python3 kpa_bridge.py --diagnose`.",
+            "**The installer** offers to run it when it cannot find the amplifier."),
+        _TABLE(["What it checks", "What a problem usually means"], [
+            ["This computer's networks", "No network, a self-assigned 169.254 address (the router did not answer), two networks "
+                                         "active at once, or a VPN that hides the local network"],
+            ["Amplifier address", "None known, mistyped, or the amplifier's address changed (DHCP). It searches and tells you the "
+                                  "address that answers"],
+            ["Same network?", "The first three numbers of the amplifier's address must match this computer's (for a /24 network)"],
+            ["Router", "Cannot reach its own router: the problem is the connection here, not the bridge"],
+            ["Ping and hardware address", "Nothing answers at all (cable, power, wrong address, Wi-Fi 'client isolation') or "
+                                          "something else owns that address"],
+            ["UDP port 1500 (the real test)", "Ping works but UDP does not: security software, another program holding "
+                                              "the amplifier, a switch or extender that drops UDP, or old firmware"],
+            ["Each network card", "The amplifier answers only from one card: switch off the others"],
+            ["Firewall and security software", "Windows Firewall rules, and programs such as Norton, McAfee or Kaspersky with their own firewall"],
+            ["Other programs", "Another bridge or an Elecraft program running on this computer"]]),
+        _P("If your friend or someone else is helping you from far away, press **Copy the report** (or send the "
+           "`kpa_connection_check.txt` file). It shows everything needed to find the cause."),
+        _NOTE("The check cannot see inside your router. If it says nothing answers at the address, check the cable and "
+              "link lights, restart the amplifier, the switch and the router, and make sure Wi-Fi 'guest' or "
+              "'client isolation' is off."),
     ]))
     S.append(("panel", "5. Using the browser panel", [
         _P("Open http://127.0.0.1:8080 (the bridge prints the address when it starts). "
@@ -7308,7 +8041,7 @@ def help_sections():
             "for each band is set in the full panel (**Panel** button, Settings). With NereusSDR press "
             "**Learn this band** there: disconnect the antenna (or switch the radio to no antenna), wait 3 seconds, "
             "press Learn. Do it once per band.",
-            "**Look > Bridge > Quit bridge** closes the bridge and its windows (only on the bridge computer). "
+            "**Stop bridge** (top right of the Applet) or **Look > Bridge > Quit bridge** closes the bridge (only on the bridge computer). "
             "**Share or restore a look** copies the look as text, or loads one.",
             "The look is saved by the bridge in `kpa1500_settings.json` and comes back at every start."),
         _P("**The FlexControl knob** works with NereusSDR as in {sec:knob}. If the knob lines show `?;` or "
@@ -7561,7 +8294,10 @@ SWR %tatg.amp_swr%   TMP %tatg.amp_temp% C   FLT %tatg.amp_fault_text%
     S.append(("flex", "FlexRadio and SmartSDR", [
         _P("With a FlexRadio the bridge makes SmartSDR show your KPA1500 as a **Power Genius XL** amplifier (PGXL) "
            "and a **Tuner Genius XL** tuner (TGXL). Nothing is needed on the Flex side except the radio on your network. "
-           "It is switched on by `--flex-emulate`, which the installer puts in the start file when you choose a FlexRadio."),
+           "It is switched on by `--flex-emulate`, which the installer puts in the start file when you choose a FlexRadio. "
+           "**The installer looks for your radio itself** (about 10 seconds) and lists what it finds, so you do not need to know "
+           "any address. If none is found it offers: no FlexRadio, search at every start, search again, type the address, or help. "
+           "You can run the same search any time with `py kpa_bridge.py --find-flex`."),
         _TABLE(["Setting (start file)", "What it does"], [
             ["FLEX_RADIO_IP = auto", "Look for the radio on the network. If none is found the bridge says so once and keeps looking quietly, so it is safe to leave on when you only use Thetis. Empty = never look for a Flex radio."],
             ["FLEX_RADIO_FALLBACK_IP", "An address to use only when the search finds nothing."],
@@ -8145,7 +8881,7 @@ PAGE_HTML = r"""<!DOCTYPE html>
 :root{--s:1;--cell:9.5;--bg:#eef1f4;--card:#fff;--fg:#111c24;--fg2:#4a5b68;--line:#c9d3db;
 --ok:#17803d;--warn:#b26b0e;--bad:#b3261e;--acc:#16708c;--bar:#dfe6eb;--btn:#e4eaef;--peak:#e3b800}
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0d1216;--card:#151e25;
---fg:#e1e8ed;--fg2:#9fb0bc;--line:#26343d;--ok:#4fc77a;--warn:#e8a33d;--bad:#ff7b72;
+--fg:#e1e8ed;--fg2:#bccad4;--line:#26343d;--ok:#4fc77a;--warn:#e8a33d;--bad:#ff7b72;
 --acc:#54b6d2;--bar:#22303a;--btn:#22303a;--peak:#ffe000}}
 :root[data-theme="dark"]{--bg:#0d1216;--card:#151e25;--fg:#e1e8ed;--fg2:#9fb0bc;--line:#26343d;
 --ok:#4fc77a;--warn:#e8a33d;--bad:#ff7b72;--acc:#54b6d2;--bar:#22303a;--btn:#22303a;--peak:#ffe000}
@@ -8158,8 +8894,10 @@ padding:.6rem;min-height:100vh}
 .nohdr .top h1,.nohdr .top .dry{display:none}
 .nohdr .top{justify-content:flex-end;margin:0 0 .25rem}
 .nohdr #gear,.nohdr .hbtn{font-size:.7rem;padding:.1rem .45rem}
-.small{font-size:.8rem;color:var(--fg2)}
-#gear,.hbtn{position:relative;z-index:5;font-size:.8rem;padding:.25rem .6rem;min-height:0;opacity:.75}
+.small{font-size:.85rem;color:var(--fg2)}
+#gear,.hbtn{position:relative;z-index:5;font-size:.9rem;padding:.25rem .6rem;min-height:0;opacity:1}
+#ampdown button{background:#fff;color:#7a0010;border-color:#fff;font-weight:700}
+#ampdown button:hover{background:#ffe000;color:#000}
 .hbtn{border:1px solid var(--line);border-radius:.4rem;background:var(--btn);color:var(--fg);text-decoration:none;line-height:1.35}
 .hbtn:hover{opacity:1;border-color:var(--acc)}
 #gear:hover,.editing #gear{opacity:1}
@@ -8195,7 +8933,7 @@ button.danger{border-color:var(--bad);color:var(--bad)}
 #offline{display:none;color:var(--bad);font-weight:600;margin-bottom:.4rem}
 #pwbox{display:none;background:var(--card);border:1px solid var(--warn);border-radius:.4rem;padding:.6rem;margin-bottom:.6rem}
 #pwbox.on{display:block}#pwbox label{margin:0 .4rem}
-#ampdown{display:none;background:var(--bad);color:#fff;font-weight:700;padding:.4rem .6rem;border-radius:.3rem;margin-bottom:.5rem}
+#ampdown{display:none;background:#b3001b;color:#fff;font-weight:700;padding:.4rem .6rem;border-radius:.3rem;margin-bottom:.5rem}
 #ampbadge{font-size:.8rem;font-weight:700;padding:.1rem .5rem;border-radius:1rem;border:1px solid var(--line)}
 #ampbadge.on{background:var(--ok);color:#fff;border-color:var(--ok)}
 #ampbadge.off{background:var(--bad);color:#fff;border-color:var(--bad)}
@@ -8364,8 +9102,8 @@ background:color-mix(in srgb,var(--bg) 70%,var(--card))}
  <div class="small">Tiles style: drag tiles to reorder, or use the arrows on each tile. Width cycles 1x/2x/3x/4x. The x hides a tile, + shows it again. Changes save automatically in this browser under the layout name. Open <b>?layout=Name</b> in another window for a different layout.</div>
  <div class="dh">Amplifier</div>
  <div class="drow">
-  <label>Amplifier address <input type="text" id="d_ampip" size="15" placeholder="192.168.0.175" autocomplete="off"></label>
-  <button id="d_ampfind">Find amplifier</button><button id="d_ampuse">Use this address</button>
+  <label>Amplifier address <input type="text" id="d_ampip" size="15" placeholder="e.g. 192.168.1.50" autocomplete="off"></label>
+  <button id="d_ampfind">Find amplifier</button><button id="d_ampuse">Use this address</button><button id="d_ampdiag" title="Find out why the amplifier does not answer: firewall, router, wrong address">Connection check</button>
   <select id="d_ampfound" style="display:none" aria-label="Amplifiers found"></select>
   <span id="d_ampstat" class="small"></span>
  </div>
@@ -9016,7 +9754,9 @@ function update(s){
   else{dn.style.display='block';
    dn.textContent=s.power==='OFF'?(s.on_network?'AMPLIFIER OFF - it is on the network at '+s.amp_ip+' but not answering (switched off or asleep). Use Power ON to wake it.'
      :'AMPLIFIER OFF - not answering at '+s.amp_ip+':'+s.amp_port+' (switched off, lost power, or the network cable is out)')
-     :'AMPLIFIER NOT FOUND at '+s.amp_ip+':'+s.amp_port+' (never seen at this address - check the address, power and cable)';}}
+     :(s.amp_ip_source==='default'?(s.finding?'SEARCHING THE NETWORK FOR THE AMPLIFIER ...':'AMPLIFIER ADDRESS NOT SET - no KPA1500 found yet. Check it is switched on and cabled to this network, then open Settings > Amplifier and press Find amplifier, or type its address. The search also repeats by itself.')
+     :'AMPLIFIER NOT FOUND at '+s.amp_ip+':'+s.amp_port+' (never seen at this address - check the address, power and cable)');
+   {const bb=document.createElement('button');bb.textContent='Connection check';bb.style.marginLeft='10px';bb.title='Find out why the amplifier does not answer';bb.onclick=()=>send('open_diag');dn.appendChild(bb);}}}
  WIDGETS.forEach(w=>{
   const r=R[w.id];if(!r.tile.parentNode)return;
   if(r.lbl&&w.kind!=='check')r.lbl.textContent=lab(w);
@@ -9510,6 +10250,7 @@ $('d_tmtitle').addEventListener('change',e=>{const o=edCur(EDIT.tm);o.title=e.ta
 $('d_tbdat').addEventListener('click',()=>{if(confirm('Make the Controls container file now?\n\nA window opens and makes it for whichever program is running (Thetis, Thetis HL2 or SDR-VST3). The program stays open and nothing in it is changed. When the window says Done, load the file in the program\'s Container Manager.\n\nThe first time you need one container saved from that program as Sample Container.dat in the bridge folder; the window tells you how.'))send('thetis_make_dat');});
 $('d_tbbuild').addEventListener('click',()=>{if(confirm('Open the Thetis setup now? It rebuilds the KPA1500 windows with this button order.\n\nThe setup window asks WHICH program to rebuild them in (Thetis, Thetis HL2 or SDR-VST3, whichever are installed), offers to close it for you and to start it again afterwards. A backup is made first.'))send('thetis_rebuild');});
 $('d_ampfind').addEventListener('click',ampFind);
+$('d_ampdiag').addEventListener('click',()=>send('open_diag'));
 $('d_ampuse').addEventListener('click',()=>send('amp_ip',{ip:$('d_ampip').value.trim()}));
 $('d_lpconnect').addEventListener('click',()=>lpSet($('d_lpport').value.trim().replace(/^com/i,'COM')));
 $('d_lpdisc').addEventListener('click',()=>{$('d_lpport').value='';lpSet('');});
@@ -10401,7 +11142,7 @@ def selftest():
         time.sleep(0.05)
     os.environ["PATH"] = old_path_
     check("on a Mac the helper is started with -s -w <this program's number> and the start is logged",
-          pr_ is not None and open(out_).read().split() == ["-s", "-w", str(os.getpid())] and "Keep-awake ON" in logged_[0])
+          os.name == "nt" or (pr_ is not None and open(out_).read().split() == ["-s", "-w", str(os.getpid())] and "Keep-awake ON" in logged_[0]))
     if pr_:
         pr_.wait(5)
     shutil.rmtree(kdir_, ignore_errors=True)
@@ -10681,6 +11422,7 @@ def selftest():
           "__KNOB_CATALOG__" not in _kp and "__VERSION__" not in _kp and "knob_set" in _kp and "knob_try" in _kp
           and json.loads(re.search(r'id="knobcat">(.*?)</script>', _kp, re.S).group(1))["events"][0][0] == KNOB_EVENT_IDS[0])
     class _FakeProc:
+        pid = 2147483646                      # no such process: taskkill on Windows just finds nothing
         def __init__(self): self.dead = False
         def poll(self): return 1 if self.dead else None
         def terminate(self): self.dead = True
@@ -11804,6 +12546,75 @@ def selftest():
     check("network choice: given ranges are used as typed; otherwise the /24 of the known address",
           [str(n) for n in discovery_networks("192.168.1.0/24, 10.1.0.0/22", "x")] == ["192.168.1.0/24", "10.1.0.0/22"]
           and ipa.ip_network("192.168.0.0/24") in discovery_networks("", "192.168.0.175"))
+    print("-- connection check (3.0n) --")
+    check("Applet Stop button: asks first, remembers 'also close this window', and the bridge honours the choice",
+          all(x in APPLET_HTML for x in ("id=\"bStop\"", "id=\"cStopClose\"", "id=\"bStopYes\""))
+          and quit_wants_applet_closed({"close_applet": False}) is False
+          and quit_wants_applet_closed({"close_applet": True}) is True and quit_wants_applet_closed(None) is True)
+    if flexemu:
+        _fx_ok = False
+        try:
+            _pr = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            _pr.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            _pr.bind(("", 4992)); _pr.close(); _fx_ok = True
+        except OSError:
+            pass
+        if _fx_ok:
+            _res = []
+            _ev = threading.Event()
+            def _fx_listen():
+                flexemu.FLEX_MATCH = ""
+                _res.append(flexemu.discover_radio(6.0, _ev))
+            _th = threading.Thread(target=_fx_listen, daemon=True); _th.start()
+            time.sleep(0.6)
+            _us = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            for _ in range(10):
+                _us.sendto(b"model=PowerGeniusXL serial=77 nickname=PGXL ip=192.168.0.9", ("127.0.0.1", 4992))
+                _us.sendto(b"model=FLEX-8400 serial=2310-1111-8400-1234 nickname=Shack_Radio ip=192.168.0.50", ("127.0.0.1", 4992))
+                time.sleep(0.4)
+                if _res:
+                    break
+            _us.close(); _th.join(8)
+            check("installer radio search (--find-flex): finds the FlexRadio and ignores an amplifier or tuner announcing itself",
+                  _res == ["192.168.0.50"] and [r[0] for r in flexemu.LAST_RADIOS] == ["192.168.0.50"])
+        else:
+            print("  (skipped: UDP port 4992 is busy here)")
+    _mac = ("en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+            "\tinet 192.168.1.20 netmask 0xffffff00 broadcast 192.168.1.255\n"
+            "lo0: flags=8049<UP,LOOPBACK,RUNNING,MULTICAST> mtu 16384\n\tinet 127.0.0.1 netmask 0xff000000\n")
+    check("connection check reads a Mac ifconfig listing",
+          parse_ifconfig(_mac)[0] == {"name": "en0", "ip": "192.168.1.20", "prefix": 24})
+    check("connection check reads a Linux 'ip addr' listing",
+          parse_ip_addr("2: eth0    inet 10.1.2.3/22 brd 10.1.3.255 scope global eth0\n")[0]["prefix"] == 22)
+    check("connection check reads default routes on Mac and Linux",
+          parse_default_route("   route to: default\n    gateway: 192.168.1.1\n  interface: en0\n")[0]["gw"] == "192.168.1.1"
+          and parse_default_route("default via 10.0.0.1 dev eth0 proto dhcp\n")[0]["name"] == "eth0")
+    check("connection check reads Mac hardware ports (Wi-Fi)",
+          parse_mac_hwports("Hardware Port: Wi-Fi\nDevice: en0\n\nHardware Port: Ethernet\nDevice: en5\n") == {"en0": "Wi-Fi", "en5": "Ethernet"})
+    _w = parse_win_json('{"ips":[{"n":"Ethernet","ip":"192.168.1.20","p":24},{"n":"Wi-Fi","ip":"192.168.1.21","p":24}],'
+                        '"routes":[{"n":"Ethernet","gw":"192.168.1.1","m":25}],"ad":[{"n":"Wi-Fi","d":"Intel AX200","s":"Up","t":"Native 802.11"}],'
+                        '"fw":{"n":"Private","e":"True"},"fr":[],"av":"Norton 360","pr":[]}')
+    check("connection check reads the Windows network facts (one-item lists too)",
+          _w and len(_w["ifs"]) == 2 and _w["ifs"][1]["wifi"] and _w["gws"][0]["gw"] == "192.168.1.1"
+          and _w["av"] == ["Norton 360"] and _w["fw"][0]["n"] == "Private")
+    _steps = []
+    _r = diagnose("127.0.0.2", P, "", progress=lambda n, t, m: _steps.append(n))
+    check("connection check: an amplifier that answers gives a GOOD NEWS result and 8 progress steps",
+          _r["ok"] and _r["summary"][0].startswith("GOOD NEWS") and _steps == list(range(1, 9)))
+    check("connection check: the text report is readable and complete",
+          "THE AMPLIFIER ANSWERS" in render_diag_text(_r) and "UDP port" in render_diag_text(_r))
+    _r2 = diagnose("127.0.0.9", P, "")
+    check("connection check: an address that does not answer gives a clear 'does not answer' result with advice",
+          not _r2["ok"] and _r2["summary"] and "DOES NOT ANSWER" in render_diag_text(_r2)
+          and any(i["level"] == "fail" for i in _r2["items"]))
+    check("connection check: bad address text is refused politely",
+          any("not a valid IPv4" in i["title"] for i in diagnose("999.1.1.1", P, "")["items"]))
+    bridge.diag_start("127.0.0.2")
+    check("connection check from the panel runs in the background and fills the result",
+          wait_for(lambda: not bridge.diag["running"] and bridge.diag["res"] is not None, 60)
+          and bridge.diag["res"]["ok"] and "THE AMPLIFIER ANSWERS" in bridge.diag["text"])
+    check("connection check page and buttons exist",
+          "api/diag?run=1" in DIAG_HTML and "bAmpDiag" in APPLET_HTML and "d_ampdiag" in PAGE_HTML)
     try:
         discovery_networks("10.0.0.0/8", "x")
         too_big_refused = False
@@ -11815,6 +12626,15 @@ def selftest():
           and resolve_amp_ip("auto", "9.9.9.9") == ("9.9.9.9", "auto")
           and resolve_amp_ip(None, "9.9.9.9") == ("9.9.9.9", "saved")
           and resolve_amp_ip(None, None) == (DEFAULT_AMP_IP, "default"))
+
+    _src0 = bridge.amp_ip_source
+    bridge.amp_ip_source = "default"
+    bridge.a.discover_net = "127.0.0.0/29"
+    _f0, _s0 = bridge.find_amps()
+    check("3.0n: default-address search uses only the network asked for (no 192.168.0.0/24)",
+          "192.168.0.0/24" not in _s0 and "127.0.0.0/29" in _s0)
+    bridge.a.discover_net = ""
+    bridge.amp_ip_source = _src0
 
     sfile = os.path.join(tempfile.gettempdir(), "kpa_ip_settings_%d.json" % os.getpid())
     bridge.a.discover_net = "127.0.0.0/29"
@@ -12317,10 +13137,16 @@ def build_parser():
         description="Bridge Thetis/Zeus TCI to an Elecraft KPA1500 and LP-100A.")
     p.add_argument("--amp-ip", default=None, metavar="ADDRESS",
                    help="KPA1500 IP address, or 'auto' to find it on the network. Default: the "
-                        "address last chosen in the panel, otherwise 192.168.0.175")
+                        "address last chosen in the panel; if none, the bridge searches the network itself")
     p.add_argument("--discover", nargs="?", const="", default=None, metavar="NETWORK",
                    help="search the network for KPA1500 amplifiers, list them and exit "
                         "(optionally give a network such as 192.168.1.0/24)")
+    p.add_argument("--find-flex", nargs="?", const=10, default=None, type=int, metavar="SECONDS",
+                   help="listen for FlexRadio announcements on the network (default 10 seconds), list the radios "
+                        "found and exit (used by the installer)")
+    p.add_argument("--diagnose", nargs="?", const="", default=None, metavar="ADDRESS",
+                   help="amplifier connection check: finds out why the amplifier does not answer "
+                        "(optionally give the amplifier's address), writes kpa_connection_check.txt and exits")
     p.add_argument("--discover-net", default="", metavar="NETWORK",
                    help="network(s) to search instead of this PC's own, e.g. 192.168.1.0/24 "
                         "(comma separated; /20 or smaller)")
@@ -12448,9 +13274,40 @@ def main():
         if flexemu:
             rc = flexemu.selftest() or rc
         sys.exit(rc)
+    if args.find_flex is not None:
+        if not flexemu:
+            print("The FlexRadio part is missing (kpa_flex_emulation.py).")
+            sys.exit(2)
+        secs = max(3, min(60, int(args.find_flex or 10)))
+        flexemu.FLEX_MATCH = ""
+        flexemu.discover_radio(float(secs), threading.Event())
+        for r in flexemu.LAST_RADIOS:
+            print("FLEXRADIO|%s|%s|%s|%s" % (r[0], r[1] or "", r[2] or "", r[3] or ""))
+        if not flexemu.LAST_RADIOS:
+            print("NO_FLEXRADIO_FOUND")
+        sys.exit(0 if flexemu.LAST_RADIOS else 1)
+    if args.diagnose is not None:
+        saved = load_settings(args.settings_file).get("amp_ip") if args.settings_file else ""
+        def _prog(n, total, text):
+            print("[%-8s] %d/%d  %s" % ("#" * n, n, total, text), flush=True)
+        print("KPA Bridge amplifier connection check (about 30 seconds, changes nothing)", flush=True)
+        res = diagnose(args.diagnose or "", args.amp_port, saved or "", progress=_prog)
+        txt = render_diag_text(res)
+        print()
+        print(txt)
+        try:
+            outp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kpa_connection_check.txt")
+            with open(outp, "w", encoding="utf-8") as fh:
+                fh.write(txt + "\n")
+            print("\nThis report was saved as: %s" % outp)
+        except OSError:
+            pass
+        sys.exit(0 if res["ok"] else 1)
     if args.discover is not None:
         saved = load_settings(args.settings_file).get("amp_ip") if args.settings_file else None
         hint, _src = resolve_amp_ip(args.amp_ip, saved)
+        if _src == "default":
+            hint = ""                                   # 3.0n: no made-up address
         try:
             nets = discovery_networks(args.discover or args.discover_net, hint)
         except ValueError as e:
